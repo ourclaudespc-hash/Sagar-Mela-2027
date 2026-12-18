@@ -224,15 +224,55 @@ function writeMirror() {
     try { localStorage.setItem('sm2027_mirror', JSON.stringify(points)); } catch (_) { /* full – ignore */ }
   }, 800);
 }
+/* ---- "Checked today" ----
+   A point counts as checked today only when data was ENTERED today: a box ticked, "Not working" switched on,
+   a note typed, a speed entered, a photo taken or a location saved. Opening a point, pressing Save without a
+   change, ticking then un-ticking, Reset, or removing things does not count. */
+function ensureBase(p) { // call BEFORE changing a point: remembers how it looked at the start of today
+  const t = todayIST();
+  if (!p.dayBase || p.dayBase.date !== t) {
+    p.dayBase = { date: t, checks: Object.assign({}, p.checks), problem: !!p.problem, note: p.note || '',
+      speed: p.speed == null ? null : p.speed, gpsAt: p.gps ? p.gps.at : null, photos: p.photos.slice() };
+  }
+}
+function hasAnyData(p) {
+  return Object.values(p.checks || {}).some(Boolean) || p.problem || !!(p.note || '').trim() || p.speed != null || p.photos.length > 0 || !!p.gps;
+}
+function enteredToday(p) {
+  const b = p.dayBase;
+  if (!b || b.date !== todayIST()) return false;
+  return CHECKS[p.type].some(c => p.checks[c.k] && !b.checks[c.k]) ||
+    (p.problem && !b.problem) ||
+    (!!(p.note || '').trim() && p.note !== b.note) ||
+    (p.speed != null && p.speed !== b.speed) ||
+    p.photos.some(id => !b.photos.includes(id)) ||
+    (!!p.gps && p.gps.at !== b.gpsAt);
+}
+function isCheckedToday(p) {
+  const t = todayIST();
+  if (!p.lastChecked || dateOfISO(p.lastChecked) !== t) return false;
+  if (p.dayBase && p.dayBase.date === t) return enteredToday(p);
+  return hasAnyData(p); // older records without a start-of-day copy
+}
+function markChecked(p) {
+  const t = todayIST();
+  const wasToday = !!p.lastChecked && dateOfISO(p.lastChecked) === t;
+  if (enteredToday(p)) {
+    if (!wasToday) p.checkedBefore = p.lastChecked || null;
+    p.lastChecked = nowISO();
+  } else if (wasToday) {
+    p.lastChecked = p.checkedBefore || null; // nothing entered today any more – go back to the earlier time
+  }
+}
 async function savePoint(p, opts) {
   opts = opts || {};
   const today = todayIST();
-  if (!opts.silent) p.lastChecked = nowISO();
+  if (!opts.silent) markChecked(p);
   p.updated = nowISO();
   try {
     await runTx(['points', 'history'], t => {
       t.objectStore('points').put(p);
-      t.objectStore('history').put(snapshot(p, today, !opts.silent));
+      t.objectStore('history').put(snapshot(p, today, isCheckedToday(p)));
     });
     flashSaved();
     writeMirror();
@@ -374,7 +414,7 @@ function renderDash(v) {
   const today = todayIST();
   const c = countStatus(points);
   const problems = points.filter(p => p.problem).sort(cmpPoints);
-  const checkedToday = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === today).length;
+  const checkedToday = points.filter(isCheckedToday).length;
   const nType = t => points.filter(p => p.type === t).length;
   let h = `<div class="brand"><img src="icons/logo.jpg" alt="Gangasagar Mela 2027 – P.H.E.D."></div>
   <p class="muted small" style="margin:4px 0 10px;text-align:center">Today: <b>${esc(fmtDayY(today))}</b> (IST) · Work period 1–17 Jan 2027</p>`;
@@ -520,9 +560,10 @@ async function renderPoint(v, id) {
     </div>
     ${p.added ? `<hr><button class="btn danger block" data-act="del-point">Remove this added point</button>` : ''}`;
 
-  $('#note').addEventListener('input', e => { p.note = e.target.value; scheduleSave(p); refreshDetailStatus(p); });
+  $('#note').addEventListener('input', e => { ensureBase(p); p.note = e.target.value; scheduleSave(p); refreshDetailStatus(p); });
   $('#note').addEventListener('blur', flushSaves);
   $('#speed').addEventListener('input', e => {
+    ensureBase(p);
     const n = parseFloat(e.target.value);
     p.speed = isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : null;
     scheduleSave(p);
@@ -535,7 +576,7 @@ async function renderPoint(v, id) {
 }
 function refreshDetailStatus(p) {
   const b = $('#stbadge'); if (b) b.innerHTML = badge(statusOf(p));
-  const l = $('#lastck'); if (l && p.lastChecked) l.textContent = fmtDateTime(p.lastChecked);
+  const l = $('#lastck'); if (l) l.textContent = p.lastChecked ? fmtDateTime(p.lastChecked) : 'never';
 }
 function renderGps(p) {
   const box = $('#gpsbox'); if (!box) return;
@@ -620,12 +661,13 @@ async function addPhoto(p, file) {
   try {
     const blob = await compressImage(file, p);
     const rec = { id: uid(), pointId: p.id, blob, at: nowISO() };
+    ensureBase(p);
     p.photos.push(rec.id);
-    p.lastChecked = nowISO(); p.updated = nowISO();
+    markChecked(p); p.updated = nowISO();
     await runTx(['photos', 'points', 'history'], t => {
       t.objectStore('photos').put(rec);
       t.objectStore('points').put(p);
-      t.objectStore('history').put(snapshot(p, todayIST(), true));
+      t.objectStore('history').put(snapshot(p, todayIST(), isCheckedToday(p)));
     });
     flashSaved(); writeMirror();
     toast(`Photo saved (${Math.round(blob.size / 1024)} KB)`);
@@ -638,13 +680,15 @@ async function addPhoto(p, file) {
 }
 async function deletePhoto(p, phid) {
   if (!await confirmBox('Delete photo?', 'This photo will be removed from this phone.', 'Delete', true)) return;
+  ensureBase(p);
   p.photos = p.photos.filter(x => x !== phid);
+  markChecked(p);
   p.updated = nowISO();
   try {
     await runTx(['photos', 'points'], t => { t.objectStore('photos').delete(phid); t.objectStore('points').put(p); });
     flashSaved(); writeMirror();
   } catch (e) { showSaveError(e); }
-  revokeUrls(); renderPhotos(p);
+  revokeUrls(); renderPhotos(p); refreshDetailStatus(p);
   $$('h3').forEach(h => { if (h.textContent.startsWith('Photos')) h.textContent = `Photos (${p.photos.length}/${MAX_PHOTOS})`; });
 }
 function viewPhoto(src) {
@@ -671,6 +715,7 @@ async function saveGps(p, btn) {
   btn.disabled = true; btn.textContent = 'Getting GPS fix…';
   try {
     const pos = await getPosition();
+    ensureBase(p);
     p.gps = Object.assign({}, pos);
     await savePoint(p);
     renderGps(p); refreshDetailStatus(p);
@@ -683,6 +728,7 @@ async function saveGps(p, btn) {
 async function savePointNow(p) {
   const pend = pendingSaves.get(p.id);
   if (pend) { clearTimeout(pend.t); pendingSaves.delete(p.id); }
+  ensureBase(p);
   const n = $('#note'); if (n) p.note = n.value;
   const sp = $('#speed');
   if (sp) { const v = parseFloat(sp.value); p.speed = isFinite(v) && v >= 0 ? Math.round(v * 10) / 10 : null; }
@@ -696,6 +742,7 @@ async function resetPoint(p) {
      Reports → Automatic safety copies.</p>`, 'Reset', true)) return;
   flushSaves();
   try { await takeSnapshot('before-reset'); } catch (e) { console.warn(e); }
+  ensureBase(p);
   p.checks = {}; p.problem = false; p.note = ''; p.speed = null;
   if (await savePoint(p)) { toast(`${p.id} reset`); render(); }
 }
@@ -705,6 +752,7 @@ async function clearGps(p) {
   if (!await confirmBox('Remove saved location?',
     `<p>The location saved on ${esc(fmtDateTime(p.gps.at))} will be removed from <b>${esc(p.id)}</b>, and its pin will disappear from the map.</p>
      <p>Then stand at the right place and tap "Save my current location" again.</p>`, 'Remove', true)) return;
+  ensureBase(p);
   p.gps = null;
   if (await savePoint(p)) { renderGps(p); toast(`Location removed from ${p.id}`); }
 }
@@ -789,6 +837,7 @@ async function startRound() {
   points.forEach(p => {
     CHECKS[p.type].forEach(c => { if (c.daily) p.checks[c.k] = false; });
     p.speed = null;
+    p.dayBase = null; ensureBase(p);
     p.updated = nowISO();
   });
   try {
@@ -918,7 +967,7 @@ async function findNear(btn) {
 function buildReport() {
   const today = todayIST();
   const c = countStatus(points);
-  const checked = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === today).length;
+  const checked = points.filter(isCheckedToday).length;
   const L1 = [];
   L1.push('*Gangasagar Mela 2027 – Wi-Fi / Charging Kiosk / LED Line Status*');
   L1.push(`Date: ${fmtDayY(today)}, ${fmtTime(nowISO())} IST`);
@@ -1128,7 +1177,8 @@ async function restoreData(data, label, photoCount, getPhotos) {
       speed: typeof p.speed === 'number' && isFinite(p.speed) ? p.speed : null,
       photos: Array.isArray(p.photos) ? p.photos.filter(x => typeof x === 'string').slice(0, MAX_PHOTOS) : [],
       gps: p.gps && isFinite(p.gps.lat) && isFinite(p.gps.lng) ? { lat: +p.gps.lat, lng: +p.gps.lng, acc: +p.gps.acc || 0, at: String(p.gps.at || '') } : null,
-      lastChecked: p.lastChecked || null, added: !!p.added, created: p.created || nowISO(), updated: p.updated || nowISO()
+      lastChecked: p.lastChecked || null, checkedBefore: p.checkedBefore || null,
+      dayBase: p.dayBase && typeof p.dayBase === 'object' && p.dayBase.checks ? p.dayBase : null, added: !!p.added, created: p.created || nowISO(), updated: p.updated || nowISO()
     }));
   if (!pts.length) { toast('⚠ Backup has no valid points.', 5000); return; }
   const ok = await confirmBox('Restore backup?',
@@ -1580,6 +1630,7 @@ document.addEventListener('click', async e => {
     case 'tog': {
       if (!p) return;
       const k = el.dataset.k;
+      ensureBase(p);
       p.checks[k] = !p.checks[k];
       el.classList.toggle('on', p.checks[k]);
       el.setAttribute('aria-pressed', p.checks[k]);
@@ -1589,6 +1640,7 @@ document.addEventListener('click', async e => {
     }
     case 'flag': {
       if (!p) return;
+      ensureBase(p);
       p.problem = !p.problem;
       el.classList.toggle('on', p.problem);
       el.setAttribute('aria-pressed', p.problem);
@@ -1710,6 +1762,13 @@ async function init() {
   }
   if (navigator.storage && navigator.storage.persist) {
     navigator.storage.persisted().then(p => p || navigator.storage.persist()).catch(() => {});
+  }
+  // One-off clean-up: points marked "checked today" although nothing is entered on them
+  const t0 = todayIST(), fix = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === t0 && !p.dayBase && !hasAnyData(p));
+  if (fix.length) {
+    fix.forEach(p => { p.lastChecked = p.checkedBefore || null; });
+    await runTx(['points'], t => fix.forEach(p => t.objectStore('points').put(p)));
+    writeMirror();
   }
   render();
   setupSW();

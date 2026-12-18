@@ -1,5 +1,5 @@
 /* Service worker: keeps the whole app available offline. Bump VERSION when files change. */
-const VERSION = 'sm2027-v1.5.0';
+const VERSION = 'sm2027-v1.6.0';
 const SHELL_CACHE = 'shell-' + VERSION;
 const TILE_CACHE = 'osm-tiles-v1';
 const MAX_TILES = 2500;
