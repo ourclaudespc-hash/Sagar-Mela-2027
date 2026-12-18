@@ -104,7 +104,7 @@ function hoursSince(iso) { return iso ? (Date.now() - new Date(iso).getTime()) /
 let db = null;
 function openDB() {
   return new Promise((resolve, reject) => {
-    const r = indexedDB.open(APP_ID, 1);
+    const r = indexedDB.open(APP_ID, 2);
     r.onupgradeneeded = () => {
       const d = r.result;
       if (!d.objectStoreNames.contains('points')) d.createObjectStore('points', { keyPath: 'id' });
@@ -115,6 +115,8 @@ function openDB() {
         d.createObjectStore('photos', { keyPath: 'id' }).createIndex('pointId', 'pointId');
       }
       if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'k' });
+      // v2: automatic safety copies
+      if (!d.objectStoreNames.contains('snapshots')) d.createObjectStore('snapshots', { keyPath: 'id' });
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -148,6 +150,7 @@ const filters = { type: 'all', loc: 'all', status: 'all', q: '' };
 let lastListOrder = [];   // ids in the order last shown in the list (for prev/next)
 let myPos = null;         // last known GPS position {lat,lng,acc,at}
 let preparedBackup = null;
+let dataVer = 0;          // goes up on every change (used to know if a prepared backup is still fresh)
 let swReg = null;
 let updateRequested = false;
 
@@ -212,6 +215,9 @@ function snapshot(p, date, userChecked) {
 }
 let mirrorTimer = null;
 function writeMirror() {
+  dataVer++;
+  scheduleAutoSnap();
+  scheduleBgBackup();
   clearTimeout(mirrorTimer);
   mirrorTimer = setTimeout(() => {
     try { localStorage.setItem('sm2027_mirror', JSON.stringify(points)); } catch (_) { /* full – ignore */ }
@@ -265,7 +271,10 @@ function flushSaves() {
   pendingSaves.clear();
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') flushSaves();
+  if (document.visibilityState === 'hidden') {
+    flushSaves();
+    if (db && dataVer !== lastSnapVer && hoursSince(meta.lastSnap) * 60 >= 10) takeSnapshot('auto').catch(() => {});
+  }
   else { renderBanners(); if (swReg) swReg.update().catch(() => {}); }
 });
 window.addEventListener('pagehide', flushSaves);
@@ -317,11 +326,12 @@ function renderBanners() {
     out.push(`<div class="banner"><span>New day (${esc(fmtDay(today))}). Start today's round?</span>
       <button class="btn primary" data-act="start-round">Start</button></div>`);
   }
-  const anyData = points.some(p => p.lastChecked);
-  if (anyData && hoursSince(meta.lastBackup) > 24) {
-    out.push(`<div class="banner danger"><span>${meta.lastBackup
-      ? 'No backup for over 24 hours.' : 'You have not made a backup yet.'}</span>
-      <button class="btn danger" data-act="goto-backup">Back up</button></div>`);
+  const due = backupDue();
+  if (due) {
+    const ready = backupFresh();
+    out.push(`<div class="banner danger"><span>${esc(due)}${ready ? ' Backup file is ready – one tap to save.' : ''}</span>
+      <button class="btn danger" data-act="quick-backup">${ready ? 'Save backup' : 'Back up'}</button></div>`);
+    scheduleBgBackup();
   }
   $('#banners').innerHTML = out.join('');
 }
@@ -737,6 +747,7 @@ async function startRound() {
     'Start round');
   if (!ok) return;
   flushSaves();
+  try { await takeSnapshot('before-round'); } catch (e) { console.warn(e); }
   points.forEach(p => {
     CHECKS[p.type].forEach(c => { if (c.daily) p.checks[c.k] = false; });
     p.speed = null;
@@ -966,25 +977,64 @@ function dataURLToBlob(dataUrl) {
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return new Blob([arr], { type: m[1] || 'image/jpeg' });
 }
-async function prepareBackup(btn) {
-  flushSaves();
-  btn.disabled = true; btn.textContent = 'Preparing backup…';
-  try {
+/* Backup is due if none for 24 h, or none yet today after 6 pm IST. Returns the reason text or ''. */
+function backupDue() {
+  if (!points.some(p => p.lastChecked)) return '';
+  if (!meta.lastBackup) return 'You have not made a backup yet.';
+  if (hoursSince(meta.lastBackup) > 24) return 'No backup for over 24 hours.';
+  const hour = Number(istParts(new Date()).hour);
+  if (hour >= 18 && dateOfISO(meta.lastBackup) !== todayIST() && dataVer > 0) return "Evening: save today's backup.";
+  return '';
+}
+const backupFresh = () => !!(preparedBackup && preparedBackup.ver === dataVer);
+let building = null;
+async function buildBackup() {
+  if (building) return building;
+  building = (async () => {
+    const ver = dataVer;
     const [pts, hist, photos, metas] = await Promise.all([getAll('points'), getAll('history'), getAll('photos'), getAll('meta')]);
     const ph = [];
     for (const r of photos) ph.push({ id: r.id, pointId: r.pointId, at: r.at, data: await blobToDataURL(r.blob) });
     const data = { app: APP_ID, format: 1, exportedAt: nowISO(), points: pts, history: hist, photos: ph,
-      meta: metas.filter(m => m.k !== 'lastBackup') };
+      meta: metas.filter(m => m.k !== 'lastBackup' && m.k !== 'lastSnap') };
     const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
     const p = istParts(new Date());
-    preparedBackup = { blob, name: `sagar-mela-2027-backup-${p.year}-${p.month}-${p.day}-${p.hour}${p.minute}.json`, photos: ph.length };
-    btn.textContent = 'Make backup file';
-    btn.disabled = false;
-    const box = $('#backupready');
-    if (box) box.innerHTML = `<div class="banner" style="margin:10px 0"><span>Backup ready: ${pts.length} points, ${ph.length} photos,
-      ${(blob.size / 1048576).toFixed(1)} MB.</span></div>
+    preparedBackup = { blob, ver, points: pts.length, photos: ph.length,
+      name: `sagar-mela-2027-backup-${p.year}-${p.month}-${p.day}-${p.hour}${p.minute}.json` };
+    return preparedBackup;
+  })();
+  try { return await building; } finally { building = null; }
+}
+/* Prepare the backup file quietly in the background when one is due, so the reminder needs one tap. */
+let bgTimer = null, bgLast = 0;
+function scheduleBgBackup() {
+  clearTimeout(bgTimer);
+  if (!db || !backupDue() || backupFresh()) return;
+  const wait = Math.max(15000, 10 * 60000 - (Date.now() - bgLast)); // at most every 10 min, 15 s after the last change
+  bgTimer = setTimeout(async () => {
+    if (!backupDue() || backupFresh() || pendingSaves.size) return;
+    bgLast = Date.now();
+    try { await buildBackup(); renderBanners(); showBackupReady(); } catch (e) { console.warn('background backup failed', e); }
+  }, wait);
+}
+function showBackupReady() {
+  const box = $('#backupready');
+  if (!box) return;
+  if (!backupFresh()) { box.innerHTML = ''; return; }
+  const b = preparedBackup;
+  box.innerHTML = `<div class="banner" style="margin:10px 0"><span>Backup ready: ${b.points} points, ${b.photos} photos,
+      ${(b.blob.size / 1048576).toFixed(1)} MB.</span></div>
       <button class="btn primary block" data-act="save-backup">Save / send backup file</button>
       <p class="small muted">Tip: choose "Save to Files" (On My iPhone or iCloud Drive), or send it to yourself on WhatsApp / Google Drive.</p>`;
+}
+async function prepareBackup(btn) {
+  flushSaves();
+  btn.disabled = true; btn.textContent = 'Preparing backup…';
+  try {
+    await buildBackup();
+    btn.textContent = 'Make backup file';
+    btn.disabled = false;
+    showBackupReady();
   } catch (e) {
     console.error(e);
     btn.disabled = false; btn.textContent = 'Make backup file';
@@ -1037,6 +1087,7 @@ async function restoreBackup(file) {
         note: typeof h.note === 'string' ? h.note : '', speed: typeof h.speed === 'number' ? h.speed : null,
         status: STATUS[h.status] ? h.status : 'pending', checked: !!h.checked, at: h.at || nowISO() }));
     const metas = (Array.isArray(data.meta) ? data.meta : []).filter(m => m && ['seeded', 'roundDate'].includes(m.k));
+    try { await takeSnapshot('before-restore'); } catch (e) { console.warn(e); }
     await runTx(['points', 'history', 'photos', 'meta'], t => {
       ['points', 'history', 'photos'].forEach(s => t.objectStore(s).clear());
       pts.forEach(p => t.objectStore('points').put(p));
@@ -1080,6 +1131,12 @@ async function renderReports(v) {
     <label class="btn block" style="margin-top:10px">Restore from backup file…
       <input type="file" id="restorein" accept="application/json,.json" style="display:none"></label>
 
+    <h2>Automatic safety copies</h2>
+    <p class="small">The app saves a copy of all ticks, notes and GPS <b>every hour</b> while you work, and keeps them for 20 days
+      (photos are not copied again – they stay on the phone). Use these to undo a mistake.
+      They live inside the app, so still make the backup file above every evening in case the phone is lost.</p>
+    <ul class="list" id="snaplist"><li class="muted">Loading…</li></ul>
+
     <h2>Daily round &amp; points</h2>
     <div class="row">
       <button class="btn" data-act="start-round">Start today's round</button>
@@ -1091,6 +1148,8 @@ async function renderReports(v) {
     <p><a class="btn block" href="help.html">Staff guide / help</a></p>
     <p class="small muted">Sagar Mela 2027 tracker · data stays on this phone only.</p>`;
   $('#restorein').addEventListener('change', e => { restoreBackup(e.target.files[0]); e.target.value = ''; });
+  showBackupReady();
+  renderSnapList(false);
   const si = $('#storageinfo');
   try {
     const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
@@ -1099,6 +1158,87 @@ async function renderReports(v) {
     if (si) si.innerHTML = `${nPh} photos stored. ` + (est ? `Using ${(est.usage / 1048576).toFixed(1)} MB${est.quota ? ` of about ${(est.quota / 1048576 / 1024).toFixed(1)} GB available` : ''}. ` : '') +
       (persisted ? '✓ Storage is marked permanent.' : 'Storage not yet marked permanent (normal on iPhone until the app is on the Home Screen).');
   } catch (_) { if (si) si.textContent = ''; }
+}
+
+/* ---------------- Automatic safety copies ---------------- */
+const SNAP_EVERY_MIN = 60, SNAP_KEEP_RECENT = 24, SNAP_KEEP_DAYS = 20;
+let snapTimer = null, lastSnapVer = -1;
+function scheduleAutoSnap() {
+  clearTimeout(snapTimer);
+  snapTimer = setTimeout(() => {
+    if (hoursSince(meta.lastSnap) * 60 >= SNAP_EVERY_MIN) takeSnapshot('auto').catch(e => console.warn(e));
+  }, 3000);
+}
+async function takeSnapshot(reason) {
+  if (!db || !points.length) return null;
+  const at = nowISO();
+  const rec = { id: at + '#' + uid(), at, reason: reason || 'auto', roundDate: meta.roundDate || null,
+    points: JSON.parse(JSON.stringify(points)) };
+  await runTx(['snapshots', 'meta'], t => {
+    t.objectStore('snapshots').put(rec);
+    t.objectStore('meta').put({ k: 'lastSnap', v: rec.at });
+  });
+  meta.lastSnap = rec.at;
+  lastSnapVer = dataVer;
+  await pruneSnapshots();
+  return rec;
+}
+async function listSnapshots() {
+  const keys = await reqP(db.transaction('snapshots').objectStore('snapshots').getAllKeys());
+  return keys.sort().reverse();
+}
+async function pruneSnapshots() {
+  const ids = await listSnapshots();
+  const keep = new Set(ids.slice(0, SNAP_KEEP_RECENT));
+  const cutoff = Date.now() - SNAP_KEEP_DAYS * 86400000;
+  const seenDay = new Set();
+  ids.forEach(id => { // newest first: keep the last copy of each day
+    const t = id.slice(0, 24); // ISO time part of the id
+    const d = dateOfISO(t);
+    if (!seenDay.has(d) && new Date(t).getTime() >= cutoff) { keep.add(id); seenDay.add(d); }
+  });
+  const del = ids.filter(id => !keep.has(id));
+  if (del.length) await runTx(['snapshots'], t => del.forEach(id => t.objectStore('snapshots').delete(id)));
+}
+async function renderSnapList(all) {
+  const box = $('#snaplist'); if (!box) return;
+  const ids = await listSnapshots();
+  if (!$('#snaplist')) return;
+  if (!ids.length) { box.innerHTML = '<li class="empty">No safety copies yet. The first one is made after your first change.</li>'; return; }
+  const shown = all ? ids : ids.slice(0, 5);
+  const recs = await Promise.all(shown.map(id => getOne('snapshots', id)));
+  box.innerHTML = recs.filter(Boolean).map(r => {
+    const prob = r.points.filter(p => p.problem).length;
+    const ticks = r.points.reduce((n, p) => n + Object.values(p.checks || {}).filter(Boolean).length, 0);
+    const why = r.reason === 'before-restore' ? ' · made before a restore' : r.reason === 'before-round' ? " · made before starting a round" : '';
+    return `<li class="item"><div><div style="font-weight:800">${esc(fmtDateTime(r.at))}</div>
+      <div class="sub">${r.points.length} points · ${ticks} ticks · ${prob} problems${esc(why)}</div></div>
+      <button class="btn" style="flex:none;min-height:48px" data-act="restore-snap" data-id="${esc(r.id)}">Restore</button></li>`;
+  }).join('') + (!all && ids.length > shown.length
+    ? `<li><button class="btn block" data-act="more-snaps">Show all ${ids.length} copies</button></li>` : '');
+}
+async function restoreSnapshot(id) {
+  const snap = await getOne('snapshots', id);
+  if (!snap) { toast('That copy is no longer available.'); return; }
+  const ok = await confirmBox('Go back to this copy?',
+    `<p>All points will go back to how they were on <b>${esc(fmtDateTime(snap.at))}</b> (ticks, problem flags, notes, speed, GPS).</p>
+     <p>Your current data is saved as a new safety copy first, so you can undo this.</p>`, 'Restore copy', true);
+  if (!ok) return;
+  flushSaves();
+  try {
+    await takeSnapshot('before-restore');
+    const photoIds = new Set(await reqP(db.transaction('photos').objectStore('photos').getAllKeys()));
+    const pts = snap.points.map(p => Object.assign({}, p, { photos: (p.photos || []).filter(x => photoIds.has(x)) }));
+    await runTx(['points'], t => {
+      t.objectStore('points').clear();
+      pts.forEach(p => t.objectStore('points').put(p));
+    });
+    points = pts;
+    lastListOrder = [];
+    writeMirror();
+    toast(`Restored the copy from ${fmtDateTime(snap.at)} ✓`, 4000);
+    render();
+  } catch (e) { console.error(e); toast('⚠ Could not restore: ' + (e.message || e), 6000); }
 }
 
 /* ---------------- Event delegation ---------------- */
@@ -1140,6 +1280,10 @@ document.addEventListener('click', async e => {
       filters.type = 'all'; filters.status = 'all'; filters.q = ''; filters.loc = el.dataset.loc; lastListOrder = []; break;
     case 'start-round': startRound(); break;
     case 'add-points': addPointsDialog(); break;
+    case 'quick-backup':
+      if (backupFresh()) { saveBackup(); break; }
+      toast('Preparing backup… then tap "Save / send backup file".', 3500);
+      // falls through
     case 'goto-backup':
       if (route().view !== 'reports') location.hash = '#/reports';
       setTimeout(() => { const b = $('[data-act=make-backup]'); if (b) { b.scrollIntoView({ block: 'center' }); prepareBackup(b); } }, 150);
@@ -1161,6 +1305,8 @@ document.addEventListener('click', async e => {
     }
     case 'make-backup': prepareBackup(el); break;
     case 'save-backup': saveBackup(); break;
+    case 'restore-snap': restoreSnapshot(el.dataset.id); break;
+    case 'more-snaps': renderSnapList(true); break;
     case 'near': findNear(el); break;
     case 'do-update':
       if (swReg && swReg.waiting) { flushSaves(); updateRequested = true; swReg.waiting.postMessage('skipWaiting'); }
@@ -1218,6 +1364,7 @@ async function init() {
   }
   render();
   setupSW();
+  if (hoursSince(meta.lastSnap) * 60 >= SNAP_EVERY_MIN && points.some(p => p.lastChecked)) takeSnapshot('auto').catch(() => {});
   // Re-check banners every few minutes (new day / backup reminder)
   setInterval(renderBanners, 5 * 60 * 1000);
 }
