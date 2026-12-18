@@ -1,0 +1,1224 @@
+/* Sagar Mela 2027 – offline checkpoint tracker
+   Plain JavaScript, no build step. All data lives in IndexedDB on the phone. */
+'use strict';
+
+/* ---------------- Constants ---------------- */
+const APP_ID = 'sagar-mela-2027';
+const ISP_LINES = 110;
+const WORK_START = '2027-01-01';
+const WORK_END = '2027-01-17';
+const MAX_PHOTOS = 3;
+const TZ = 'Asia/Kolkata';
+
+const LOCS = {
+  MMG: 'Main Mela Ground', KAC: 'Kachuberia', CHE: 'Chemaguri', BEN: 'Benubon',
+  BUF: 'Buffer Zone', NAM: 'Namkhana', LOT: 'LOT-8'
+};
+const LOC_ORDER = ['MMG', 'KAC', 'CHE', 'BEN', 'BUF', 'NAM', 'LOT'];
+const TYPE_ORDER = ['K', 'W', 'L'];
+const TYPES = {
+  K: { name: 'Kiosk', plural: 'Kiosks' },
+  W: { name: 'Outdoor Wi-Fi', plural: 'Outdoor Wi-Fi' },
+  L: { name: 'LED line', plural: 'LED lines' }
+};
+// daily: true = cleared by "Start today's round"
+const CHECKS = {
+  K: [
+    { k: 'charger_inst', l: 'Charging station installed', daily: false },
+    { k: 'router_inst', l: 'Router installed', daily: false },
+    { k: 'internet', l: 'Internet live', daily: true },
+    { k: 'power', l: 'Power OK', daily: true },
+    { k: 'charging', l: 'Charging working', daily: true },
+    { k: 'speed_cov', l: 'Speed/coverage OK', daily: true }
+  ],
+  W: [
+    { k: 'ap_inst', l: 'Access point installed', daily: false },
+    { k: 'cat6', l: 'Cat 6 laid', daily: false },
+    { k: 'internet', l: 'Internet live', daily: true },
+    { k: 'speed_cov', l: 'Speed/coverage OK', daily: true }
+  ],
+  L: [
+    { k: 'line_live', l: 'Line live', daily: true },
+    { k: 'line_speed', l: 'Speed OK', daily: true }
+  ]
+};
+const STATUS = {
+  problem: { l: 'Problem', cls: 'problem', color: '#d00000' },
+  ok: { l: 'All OK', cls: 'ok', color: '#0a8a32' },
+  pending: { l: 'Pending', cls: 'pending', color: '#7a7a7a' },
+  notlive: { l: 'Not live yet', cls: 'notlive', color: '#8a8ab8' }
+};
+const STATUS_ORDER = ['problem', 'pending', 'ok', 'notlive'];
+
+/* ---------------- Small helpers ---------------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+const pad2 = n => String(n).padStart(2, '0');
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const nowISO = () => new Date().toISOString();
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function istParts(d) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false
+  }).formatToParts(d);
+  const o = {};
+  parts.forEach(p => { o[p.type] = p.value; });
+  if (o.hour === '24') o.hour = '00';
+  return o;
+}
+function todayIST() {
+  const p = istParts(new Date());
+  return `${p.year}-${p.month}-${p.day}`;
+}
+function dateOfISO(iso) {
+  const p = istParts(new Date(iso));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+function fmtDay(ymd) { // "8 Jan"
+  if (!ymd) return '';
+  const [, m, d] = ymd.split('-').map(Number);
+  return `${d} ${MONTHS[m - 1]}`;
+}
+function fmtDayY(ymd) { return ymd ? `${fmtDay(ymd)} ${ymd.slice(0, 4)}` : ''; }
+function fmtTime(iso) { // "6:45 pm"
+  const p = istParts(new Date(iso));
+  let h = Number(p.hour);
+  const ap = h >= 12 ? 'pm' : 'am';
+  h = h % 12 || 12;
+  return `${h}:${p.minute} ${ap}`;
+}
+function fmtDateTime(iso) { // "8 Jan, 6:45 pm"
+  if (!iso) return '';
+  return `${fmtDay(dateOfISO(iso))}, ${fmtTime(iso)}`;
+}
+function hoursSince(iso) { return iso ? (Date.now() - new Date(iso).getTime()) / 3600000 : Infinity; }
+
+/* ---------------- IndexedDB ---------------- */
+let db = null;
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const r = indexedDB.open(APP_ID, 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('points')) d.createObjectStore('points', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('history')) {
+        d.createObjectStore('history', { keyPath: 'key' }).createIndex('pointId', 'pointId');
+      }
+      if (!d.objectStoreNames.contains('photos')) {
+        d.createObjectStore('photos', { keyPath: 'id' }).createIndex('pointId', 'pointId');
+      }
+      if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'k' });
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.onblocked = () => reject(new Error('Database blocked – close other copies of the app.'));
+  });
+}
+function reqP(r) {
+  return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+/* Run fn(tx) inside one transaction; resolves after it is committed to disk. */
+function runTx(stores, fn) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(stores, 'readwrite');
+    let out;
+    t.oncomplete = () => resolve(out);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('Save aborted'));
+    try { out = fn(t); } catch (e) { try { t.abort(); } catch (_) { /* ignore */ } reject(e); }
+  });
+}
+async function getAll(store) { return reqP(db.transaction(store).objectStore(store).getAll()); }
+async function getByIndex(store, idx, key) {
+  return reqP(db.transaction(store).objectStore(store).index(idx).getAll(key));
+}
+async function getOne(store, key) { return reqP(db.transaction(store).objectStore(store).get(key)); }
+
+/* ---------------- State ---------------- */
+let points = [];          // all points, in memory
+let meta = {};            // key/value settings
+const filters = { type: 'all', loc: 'all', status: 'all', q: '' };
+let lastListOrder = [];   // ids in the order last shown in the list (for prev/next)
+let myPos = null;         // last known GPS position {lat,lng,acc,at}
+let preparedBackup = null;
+let swReg = null;
+let updateRequested = false;
+
+const byId = id => points.find(p => p.id === id);
+
+function cmpPoints(a, b) {
+  return (LOC_ORDER.indexOf(a.loc) - LOC_ORDER.indexOf(b.loc)) ||
+    (TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type)) ||
+    (a.num - b.num);
+}
+
+function newPoint(loc, type, num, goLive, added) {
+  return {
+    id: `${loc}-${type}${pad2(num)}`, loc, type, num, goLive,
+    checks: {}, problem: false, note: '', speed: null, photos: [], gps: null,
+    lastChecked: null, added: !!added, created: nowISO(), updated: nowISO()
+  };
+}
+function seedPoints() {
+  const out = [];
+  const add = (loc, type, from, to, goLive) => {
+    for (let i = from; i <= to; i++) out.push(newPoint(loc, type, i, goLive, false));
+  };
+  // Kiosks (58)
+  add('MMG', 'K', 1, 12, '2027-01-03');
+  add('MMG', 'K', 13, 28, '2027-01-08');
+  add('KAC', 'K', 1, 10, '2027-01-08');
+  add('CHE', 'K', 1, 4, '2027-01-08');
+  add('BEN', 'K', 1, 4, '2027-01-08');
+  add('BUF', 'K', 1, 12, '2027-01-08');
+  // Outdoor Wi-Fi (22)
+  add('MMG', 'W', 1, 22, '2027-01-01');
+  // LED lines (30)
+  add('MMG', 'L', 1, 11, '2027-01-05');
+  add('NAM', 'L', 1, 5, '2027-01-05');
+  add('LOT', 'L', 1, 5, '2027-01-05');
+  add('KAC', 'L', 1, 3, '2027-01-05');
+  add('BEN', 'L', 1, 3, '2027-01-05');
+  add('CHE', 'L', 1, 3, '2027-01-05');
+  return out;
+}
+
+function statusOf(p, date) {
+  date = date || todayIST();
+  if (p.problem) return 'problem';
+  if (date < p.goLive) return 'notlive';
+  return CHECKS[p.type].every(c => p.checks[c.k]) ? 'ok' : 'pending';
+}
+function countStatus(list, date) {
+  const c = { total: list.length, ok: 0, pending: 0, problem: 0, notlive: 0 };
+  list.forEach(p => { c[statusOf(p, date)]++; });
+  return c;
+}
+
+/* ---------------- Saving ---------------- */
+function snapshot(p, date, userChecked) {
+  return {
+    key: `${p.id}|${date}`, pointId: p.id, date,
+    checks: Object.assign({}, p.checks), problem: !!p.problem, note: p.note || '',
+    speed: p.speed, status: statusOf(p, date), checked: !!userChecked, at: nowISO()
+  };
+}
+let mirrorTimer = null;
+function writeMirror() {
+  clearTimeout(mirrorTimer);
+  mirrorTimer = setTimeout(() => {
+    try { localStorage.setItem('sm2027_mirror', JSON.stringify(points)); } catch (_) { /* full – ignore */ }
+  }, 800);
+}
+async function savePoint(p, opts) {
+  opts = opts || {};
+  const today = todayIST();
+  if (!opts.silent) p.lastChecked = nowISO();
+  p.updated = nowISO();
+  try {
+    await runTx(['points', 'history'], t => {
+      t.objectStore('points').put(p);
+      t.objectStore('history').put(snapshot(p, today, !opts.silent));
+    });
+    flashSaved();
+    writeMirror();
+    if (route().view === 'point' && route().arg === p.id) { refreshDetailStatus(p); renderHistory(p); }
+    return true;
+  } catch (e) {
+    console.error(e);
+    showSaveError(e);
+    return false;
+  }
+}
+async function setMeta(k, v) {
+  meta[k] = v;
+  await runTx(['meta'], t => t.objectStore('meta').put({ k, v }));
+}
+function flashSaved() {
+  const el = $('#saved');
+  el.textContent = '✓ Saved';
+  el.classList.add('show');
+  clearTimeout(flashSaved.t);
+  flashSaved.t = setTimeout(() => el.classList.remove('show'), 1200);
+}
+function showSaveError(e) {
+  toast('⚠ Could NOT save! ' + (e && e.name === 'QuotaExceededError'
+    ? 'Phone storage is full. Make a backup and delete old photos.'
+    : 'Please try again.'), 6000);
+}
+
+/* Debounced saves for typing (note / speed) */
+const pendingSaves = new Map();
+function scheduleSave(p) {
+  if (pendingSaves.has(p.id)) clearTimeout(pendingSaves.get(p.id).t);
+  pendingSaves.set(p.id, { p, t: setTimeout(() => { pendingSaves.delete(p.id); savePoint(p); }, 500) });
+}
+function flushSaves() {
+  pendingSaves.forEach(({ p, t }) => { clearTimeout(t); savePoint(p); });
+  pendingSaves.clear();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushSaves();
+  else { renderBanners(); if (swReg) swReg.update().catch(() => {}); }
+});
+window.addEventListener('pagehide', flushSaves);
+
+/* ---------------- UI helpers ---------------- */
+function toast(msg, ms) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove('show'), ms || 2500);
+}
+function badge(st) { return `<span class="badge ${STATUS[st].cls}">${esc(STATUS[st].l)}</span>`; }
+function openModal(html) {
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${html}</div>`;
+  m.hidden = false;
+  return m;
+}
+function closeModal() { const m = $('#modal'); m.hidden = true; m.innerHTML = ''; }
+function confirmBox(title, bodyHtml, okLabel, danger) {
+  return new Promise(resolve => {
+    const m = openModal(`<h2>${esc(title)}</h2><div>${bodyHtml}</div>
+      <div class="row" style="margin-top:16px">
+        <button class="btn" data-r="0">Cancel</button>
+        <button class="btn ${danger ? 'danger' : 'primary'}" data-r="1">${esc(okLabel || 'OK')}</button>
+      </div>`);
+    m.onclick = e => {
+      const b = e.target.closest('[data-r]');
+      if (b) { closeModal(); m.onclick = null; resolve(b.dataset.r === '1'); }
+      else if (e.target === m) { closeModal(); m.onclick = null; resolve(false); }
+    };
+  });
+}
+let liveUrls = [];
+function blobUrl(blob) { const u = URL.createObjectURL(blob); liveUrls.push(u); return u; }
+function revokeUrls() { liveUrls.forEach(u => URL.revokeObjectURL(u)); liveUrls = []; }
+
+/* ---------------- Banners ---------------- */
+function inWorkPeriod(d) { return d >= WORK_START && d <= WORK_END; }
+function renderBanners() {
+  const out = [];
+  const today = todayIST();
+  if (swReg && swReg.waiting) {
+    out.push(`<div class="banner"><span>New version of the app is ready.</span>
+      <button class="btn primary" data-act="do-update">Update</button></div>`);
+  }
+  if (inWorkPeriod(today) && meta.roundDate !== today) {
+    out.push(`<div class="banner"><span>New day (${esc(fmtDay(today))}). Start today's round?</span>
+      <button class="btn primary" data-act="start-round">Start</button></div>`);
+  }
+  const anyData = points.some(p => p.lastChecked);
+  if (anyData && hoursSince(meta.lastBackup) > 24) {
+    out.push(`<div class="banner danger"><span>${meta.lastBackup
+      ? 'No backup for over 24 hours.' : 'You have not made a backup yet.'}</span>
+      <button class="btn danger" data-act="goto-backup">Back up</button></div>`);
+  }
+  $('#banners').innerHTML = out.join('');
+}
+
+/* ---------------- Router ---------------- */
+let currentMap = null;
+function route() {
+  const h = location.hash || '#/dash';
+  const parts = h.slice(2).split('/');
+  return { view: parts[0] || 'dash', arg: parts[1] ? decodeURIComponent(parts[1]) : '' };
+}
+function render() {
+  flushSaves();
+  revokeUrls();
+  if (currentMap) { currentMap.remove(); currentMap = null; }
+  const { view, arg } = route();
+  $$('.tabbar a').forEach(a => a.classList.toggle('active',
+    a.dataset.tab === view || (view === 'point' && a.dataset.tab === 'list')));
+  renderBanners();
+  const v = $('#view');
+  if (view === 'list') renderList(v);
+  else if (view === 'point') renderPoint(v, arg);
+  else if (view === 'map') renderMap(v);
+  else if (view === 'reports') renderReports(v);
+  else renderDash(v);
+  window.scrollTo(0, 0);
+}
+function setTitle(t) { $('#title').textContent = t; }
+
+/* ---------------- Dashboard ---------------- */
+function stackedBar(c) {
+  if (!c.total) return '<div class="bar"></div>';
+  const seg = (n, cls) => n ? `<span class="${cls}" style="width:${(n / c.total * 100).toFixed(2)}%"></span>` : '';
+  return `<div class="bar" role="img" aria-label="${c.ok} OK, ${c.problem} problems, ${c.pending} pending, ${c.notlive} not live">${
+    seg(c.ok, 's-ok')}${seg(c.problem, 's-bad')}${seg(c.pending, 's-pend')}${seg(c.notlive, 's-nl')}</div>`;
+}
+function renderDash(v) {
+  setTitle('Sagar Mela 2027');
+  const today = todayIST();
+  const c = countStatus(points);
+  const problems = points.filter(p => p.problem).sort(cmpPoints);
+  const checkedToday = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === today).length;
+  const nType = t => points.filter(p => p.type === t).length;
+  let h = `<p class="muted small" style="margin:4px 0 10px">Today: <b>${esc(fmtDayY(today))}</b> (IST) · Work period 1–17 Jan 2027</p>`;
+
+  if (points.length > ISP_LINES) {
+    h += `<div class="banner danger" style="margin:0 0 12px">⚠ ${points.length} points but only ${ISP_LINES} ISP lines.
+      Ask the ISP for ${points.length - ISP_LINES} more line${points.length - ISP_LINES > 1 ? 's' : ''}.</div>`;
+  }
+
+  h += `<h2 style="margin-top:0">Open problems (${problems.length})</h2>`;
+  if (problems.length) {
+    h += '<ul class="list">' + problems.map(p => `<li><a class="item problem" href="#/point/${encodeURIComponent(p.id)}">
+      <div><div class="id">${esc(p.id)}</div><div class="sub">${esc(LOCS[p.loc])} · ${esc(TYPES[p.type].name)}</div>
+      ${p.note ? `<div class="note">${esc(p.note.slice(0, 120))}</div>` : ''}</div>${badge('problem')}</a></li>`).join('') + '</ul>';
+  } else {
+    h += '<div class="empty">No open problems 👍</div>';
+  }
+
+  h += `<h2>Status today</h2><div class="cards">
+    <a class="card stat total" href="#/list" data-act="filter-status" data-st="all"><div class="n">${c.total}</div>
+      <div class="l">Total points</div><div class="small muted">${nType('K')} kiosks · ${nType('W')} Wi-Fi · ${nType('L')} LED · ISP lines ${ISP_LINES}</div></a>
+    <a class="card stat ok" href="#/list" data-act="filter-status" data-st="ok"><div class="n">${c.ok}</div><div class="l">All OK</div></a>
+    <a class="card stat pend" href="#/list" data-act="filter-status" data-st="pending"><div class="n">${c.pending}</div><div class="l">Pending</div></a>
+    <a class="card stat bad" href="#/list" data-act="filter-status" data-st="problem"><div class="n">${c.problem}</div><div class="l">Problems</div></a>
+    <a class="card stat nl" href="#/list" data-act="filter-status" data-st="notlive"><div class="n">${c.notlive}</div><div class="l">Not live yet</div></a>
+  </div>
+  <p style="font-weight:700">Checked today: ${checkedToday} / ${points.length}${meta.roundDate === today ? ' · round started ✓' : ''}</p>`;
+
+  h += '<h2>Progress by location</h2>';
+  LOC_ORDER.forEach(loc => {
+    const lp = points.filter(p => p.loc === loc);
+    if (!lp.length) return;
+    const lc = countStatus(lp);
+    h += `<a class="prog" href="#/list" data-act="filter-loc" data-loc="${esc(loc)}" style="display:block;color:inherit;text-decoration:none">
+      <div class="hd"><span>${esc(LOCS[loc])}</span><span>${lc.ok}/${lc.total} OK${lc.problem ? ` · <span style="color:var(--bad)">${lc.problem} ⚠</span>` : ''}</span></div>
+      ${stackedBar(lc)}</a>`;
+  });
+  h += `<div class="legend"><span><i style="background:var(--ok)"></i>All OK</span><span><i style="background:var(--bad)"></i>Problem</span>
+    <span><i style="background:#9e9e9e"></i>Pending</span><span><i style="background:var(--nl-bg);border:1px dashed var(--line)"></i>Not live yet</span></div>`;
+
+  h += `<h2>Actions</h2><div class="row">
+    <button class="btn primary" data-act="start-round">Start today's round</button>
+    <button class="btn" data-act="add-points">+ Add kiosk</button></div>
+    <div class="row" style="margin-top:10px"><a class="btn" href="#/reports">Share today's report</a></div>`;
+  v.innerHTML = h;
+}
+
+/* ---------------- Points list ---------------- */
+function filteredPoints() {
+  const q = filters.q.trim().toLowerCase();
+  return points.filter(p =>
+    (filters.type === 'all' || p.type === filters.type) &&
+    (filters.loc === 'all' || p.loc === filters.loc) &&
+    (filters.status === 'all' || statusOf(p) === filters.status) &&
+    (!q || p.id.toLowerCase().includes(q) || (p.note || '').toLowerCase().includes(q))
+  ).sort(cmpPoints);
+}
+function renderList(v) {
+  setTitle('Points');
+  const chip = (val, label) => `<button class="chip ${filters.type === val ? 'on' : ''}" data-act="ftype" data-v="${val}">${esc(label)}</button>`;
+  v.innerHTML = `<div class="filters">
+    <input type="search" id="q" placeholder="Search ID or note (e.g. K05)" value="${esc(filters.q)}" autocomplete="off" autocapitalize="characters">
+    <div class="chips">${chip('all', 'All types')}${chip('K', 'Kiosks')}${chip('W', 'Wi-Fi')}${chip('L', 'LED')}</div>
+    <div class="two">
+      <select id="floc" aria-label="Location"><option value="all">All locations</option>${
+        LOC_ORDER.map(l => `<option value="${l}" ${filters.loc === l ? 'selected' : ''}>${esc(LOCS[l])}</option>`).join('')}</select>
+      <select id="fst" aria-label="Status"><option value="all">All statuses</option>${
+        STATUS_ORDER.map(s => `<option value="${s}" ${filters.status === s ? 'selected' : ''}>${esc(STATUS[s].l)}</option>`).join('')}</select>
+    </div></div>
+    <div class="row" style="margin-bottom:10px;align-items:center"><span id="count" class="muted" style="flex:1"></span>
+      <button class="btn" style="flex:none" data-act="add-points">+ Add kiosk</button></div>
+    <ul class="list" id="plist"></ul>`;
+  $('#q').addEventListener('input', e => { filters.q = e.target.value; renderListItems(); });
+  $('#floc').addEventListener('change', e => { filters.loc = e.target.value; renderListItems(); });
+  $('#fst').addEventListener('change', e => { filters.status = e.target.value; renderListItems(); });
+  renderListItems();
+}
+function renderListItems() {
+  const list = filteredPoints();
+  lastListOrder = list.map(p => p.id);
+  $('#count').textContent = `${list.length} of ${points.length} points`;
+  $$('.chip[data-act=ftype]').forEach(b => b.classList.toggle('on', b.dataset.v === filters.type));
+  $('#plist').innerHTML = list.length ? list.map(p => {
+    const st = statusOf(p);
+    return `<li><a class="item ${st === 'problem' ? 'problem' : ''}" href="#/point/${encodeURIComponent(p.id)}">
+      <div style="min-width:0"><div class="id">${esc(p.id)}</div>
+      <div class="sub">${esc(LOCS[p.loc])} · ${esc(TYPES[p.type].name)} · live ${esc(fmtDay(p.goLive))}${p.gps ? ' · 📍' : ''}${p.photos.length ? ' · 📷' + p.photos.length : ''}</div>
+      ${p.note ? `<div class="note">${esc(p.note.slice(0, 90))}</div>` : ''}</div>${badge(st)}</a></li>`;
+  }).join('') : '<li class="empty">No points match these filters.</li>';
+}
+
+/* ---------------- Point detail ---------------- */
+async function renderPoint(v, id) {
+  const p = byId(id);
+  if (!p) { v.innerHTML = `<div class="empty">Point ${esc(id)} not found.</div><a class="btn block" href="#/list">Back to list</a>`; return; }
+  setTitle(p.id);
+  if (!lastListOrder.length) lastListOrder = filteredPoints().map(x => x.id);
+  const idx = lastListOrder.indexOf(p.id);
+  const prev = idx > 0 ? lastListOrder[idx - 1] : null;
+  const next = idx >= 0 && idx < lastListOrder.length - 1 ? lastListOrder[idx + 1] : null;
+  const st = statusOf(p);
+  const tog = c => `<button class="tog ${p.checks[c.k] ? 'on' : ''}" data-act="tog" data-k="${esc(c.k)}" aria-pressed="${!!p.checks[c.k]}">
+      <span class="box">${p.checks[c.k] ? '✓' : ''}</span><span>${esc(c.l)}</span>${c.daily ? '<span class="tag">daily</span>' : ''}</button>`;
+
+  v.innerHTML = `
+    <div class="row" style="margin-bottom:8px"><a class="btn" style="flex:none" href="#/list">‹ Back</a></div>
+    <div class="dhead"><div><div class="id">${esc(p.id)}</div>
+      <div class="muted">${esc(TYPES[p.type].name)} · ${esc(LOCS[p.loc])}</div>
+      <div class="muted small">Go-live ${esc(fmtDay(p.goLive))} · Last checked: <span id="lastck">${p.lastChecked ? esc(fmtDateTime(p.lastChecked)) : 'never'}</span></div></div>
+      <div id="stbadge">${badge(st)}</div></div>
+
+    <h3>Checks</h3>
+    <div class="toggles">${CHECKS[p.type].map(tog).join('')}</div>
+
+    <h3>Problem</h3>
+    <button class="tog flag ${p.problem ? 'on' : ''}" data-act="flag" aria-pressed="${!!p.problem}">
+      <span class="box">${p.problem ? '!' : ''}</span><span>Not working</span><span class="tag">problem</span></button>
+
+    <label class="f" for="note">Note</label>
+    <textarea id="note" placeholder="What is wrong / what was done / who to call">${esc(p.note)}</textarea>
+
+    <label class="f" for="speed">Speed test (Mbps)</label>
+    <input id="speed" type="number" inputmode="decimal" step="0.1" min="0" placeholder="e.g. 25" value="${p.speed == null ? '' : esc(p.speed)}">
+
+    <h3>Photos (${p.photos.length}/${MAX_PHOTOS})</h3>
+    <div class="photos" id="photos"></div>
+
+    <h3>Location</h3>
+    <div id="gpsbox"></div>
+    <button class="btn primary block" data-act="gps">📍 Save my current location</button>
+
+    <h3>History</h3>
+    <div id="hist" class="muted">Loading…</div>
+
+    <div class="navrow">
+      ${prev ? `<a class="btn" href="#/point/${encodeURIComponent(prev)}">‹ ${esc(prev)}</a>` : '<span></span>'}
+      ${next ? `<a class="btn" href="#/point/${encodeURIComponent(next)}">${esc(next)} ›</a>` : '<span></span>'}
+    </div>
+    ${p.added ? `<hr><button class="btn danger block" data-act="del-point">Remove this added point</button>` : ''}`;
+
+  $('#note').addEventListener('input', e => { p.note = e.target.value; scheduleSave(p); refreshDetailStatus(p); });
+  $('#note').addEventListener('blur', flushSaves);
+  $('#speed').addEventListener('input', e => {
+    const n = parseFloat(e.target.value);
+    p.speed = isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : null;
+    scheduleSave(p);
+  });
+  $('#speed').addEventListener('blur', flushSaves);
+  v.dataset.pid = p.id;
+  renderGps(p);
+  renderPhotos(p);
+  renderHistory(p);
+}
+function refreshDetailStatus(p) {
+  const b = $('#stbadge'); if (b) b.innerHTML = badge(statusOf(p));
+  const l = $('#lastck'); if (l && p.lastChecked) l.textContent = fmtDateTime(p.lastChecked);
+}
+function renderGps(p) {
+  const box = $('#gpsbox'); if (!box) return;
+  if (!p.gps) { box.innerHTML = '<div class="gps muted">No location saved yet. Stand at the point and tap the button.</div>'; return; }
+  const g = p.gps;
+  box.innerHTML = `<div class="gps"><div class="kv">
+    <b>Lat, Lng</b><span>${esc(g.lat.toFixed(6))}, ${esc(g.lng.toFixed(6))}</span>
+    <b>Accuracy</b><span>±${esc(Math.round(g.acc))} m</span>
+    <b>Saved</b><span>${esc(fmtDateTime(g.at))}</span></div>
+    <a class="small" href="https://maps.apple.com/?q=${encodeURIComponent(g.lat + ',' + g.lng)}" target="_blank" rel="noopener">Open in Maps (needs internet)</a></div>`;
+}
+async function renderPhotos(p) {
+  const box = $('#photos'); if (!box) return;
+  let html = '';
+  for (const phid of p.photos) {
+    const rec = await getOne('photos', phid);
+    if (!rec) continue;
+    const url = blobUrl(rec.blob);
+    html += `<div class="photo"><img src="${url}" alt="Photo of ${esc(p.id)}" data-act="view-photo" data-src="${url}">
+      <button class="del" data-act="del-photo" data-ph="${esc(phid)}" aria-label="Delete photo">×</button></div>`;
+  }
+  if (p.photos.length < MAX_PHOTOS) {
+    html += `<label class="photo addphoto">📷<span>Add photo</span>
+      <input type="file" accept="image/*" capture="environment" id="photoin"></label>`;
+  }
+  if (route().view !== 'point' || $('#view').dataset.pid !== p.id) return; // navigated away
+  box.innerHTML = html;
+  const inp = $('#photoin');
+  if (inp) inp.addEventListener('change', e => addPhoto(p, e.target.files && e.target.files[0]));
+}
+async function renderHistory(p) {
+  const box = $('#hist'); if (!box) return;
+  const recs = (await getByIndex('history', 'pointId', p.id)).sort((a, b) => b.date.localeCompare(a.date));
+  if (!$('#hist')) return;
+  if (!recs.length) { box.innerHTML = 'No history yet.'; return; }
+  box.classList.remove('muted');
+  box.innerHTML = recs.map(r => {
+    const fails = CHECKS[p.type].filter(c => !r.checks[c.k]).map(c => c.l);
+    return `<div class="hist ${r.status === 'problem' ? 'problem' : r.status === 'ok' ? 'ok' : ''}">
+      <div><b>${esc(fmtDay(r.date))}</b> ${badge(r.status)} ${r.checked ? '' : '<span class="small muted">(not re-checked)</span>'}</div>
+      ${r.status !== 'notlive' && fails.length ? `<div class="fail">Not ticked: ${esc(fails.join(', '))}</div>` : ''}
+      ${r.speed != null ? `<div class="small">Speed: ${esc(r.speed)} Mbps</div>` : ''}
+      ${r.note ? `<div class="small">${esc(r.note)}</div>` : ''}
+      <div class="small muted">Last change ${esc(fmtTime(r.at))}</div></div>`;
+  }).join('');
+}
+
+/* Photos */
+function loadImage(url) {
+  return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Cannot read image')); i.src = url; });
+}
+async function compressImage(file, p, max = 1280, quality = 0.72) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const s = Math.min(1, max / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.round(w * s); c.height = Math.round(h * s);
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    // Stamp ID + date/time (IST) on the photo as evidence
+    const label = `${p.id}  ${fmtDayY(todayIST())} ${fmtTime(nowISO())} IST`;
+    const fs = Math.max(16, Math.round(c.width / 40));
+    ctx.font = `bold ${fs}px sans-serif`;
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, c.height - fs * 1.6, tw + fs, fs * 1.6);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, fs / 2, c.height - fs * 0.5);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
+    if (!blob) throw new Error('Could not compress photo');
+    return blob;
+  } finally { URL.revokeObjectURL(url); }
+}
+async function addPhoto(p, file) {
+  if (!file) return;
+  if (p.photos.length >= MAX_PHOTOS) { toast(`Max ${MAX_PHOTOS} photos. Delete one first.`); return; }
+  toast('Saving photo…');
+  const before = p.photos.slice();
+  try {
+    const blob = await compressImage(file, p);
+    const rec = { id: uid(), pointId: p.id, blob, at: nowISO() };
+    p.photos.push(rec.id);
+    p.lastChecked = nowISO(); p.updated = nowISO();
+    await runTx(['photos', 'points', 'history'], t => {
+      t.objectStore('photos').put(rec);
+      t.objectStore('points').put(p);
+      t.objectStore('history').put(snapshot(p, todayIST(), true));
+    });
+    flashSaved(); writeMirror();
+    toast(`Photo saved (${Math.round(blob.size / 1024)} KB)`);
+  } catch (e) {
+    console.error(e);
+    p.photos = before; // undo – the photo was not stored
+    toast('⚠ Photo not saved: ' + (e.message || e), 5000);
+  }
+  if (route().arg === p.id) { revokeUrls(); renderPhotos(p); refreshDetailStatus(p); $$('h3').forEach(h => { if (h.textContent.startsWith('Photos')) h.textContent = `Photos (${p.photos.length}/${MAX_PHOTOS})`; }); }
+}
+async function deletePhoto(p, phid) {
+  if (!await confirmBox('Delete photo?', 'This photo will be removed from this phone.', 'Delete', true)) return;
+  p.photos = p.photos.filter(x => x !== phid);
+  p.updated = nowISO();
+  try {
+    await runTx(['photos', 'points'], t => { t.objectStore('photos').delete(phid); t.objectStore('points').put(p); });
+    flashSaved(); writeMirror();
+  } catch (e) { showSaveError(e); }
+  revokeUrls(); renderPhotos(p);
+  $$('h3').forEach(h => { if (h.textContent.startsWith('Photos')) h.textContent = `Photos (${p.photos.length}/${MAX_PHOTOS})`; });
+}
+function viewPhoto(src) {
+  const d = document.createElement('div');
+  d.className = 'viewer';
+  d.innerHTML = `<img src="${esc(src)}" alt="Photo"><button class="btn">Close ✕</button>`;
+  d.addEventListener('click', () => d.remove());
+  document.body.appendChild(d);
+}
+
+/* GPS */
+function getPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) { reject(new Error('GPS not available on this device')); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos => { myPos = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy, at: nowISO() }; resolve(myPos); },
+      err => reject(new Error(err.code === 1 ? 'Location permission denied. Allow it in Settings › Privacy › Location Services › Safari Websites.'
+        : err.code === 3 ? 'GPS timed out. Step into the open and try again.' : 'Could not get location.')),
+      { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 });
+  });
+}
+async function saveGps(p, btn) {
+  if (p.gps && !await confirmBox('Replace location?', `This point already has a location saved on ${esc(fmtDateTime(p.gps.at))}.`, 'Replace')) return;
+  btn.disabled = true; btn.textContent = 'Getting GPS fix…';
+  try {
+    const pos = await getPosition();
+    p.gps = Object.assign({}, pos);
+    await savePoint(p);
+    renderGps(p); refreshDetailStatus(p);
+    toast(`Location saved (±${Math.round(pos.acc)} m)`);
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+  btn.disabled = false; btn.textContent = '📍 Save my current location';
+}
+
+/* ---------------- Add points ---------------- */
+function nextNum(loc, type) {
+  return points.filter(p => p.loc === loc && p.type === type).reduce((m, p) => Math.max(m, p.num), 0) + 1;
+}
+function addPointsDialog() {
+  const m = openModal(`<h2>Add points (add letter)</h2>
+    <label class="f" for="ap-type">Type</label>
+    <select id="ap-type">${TYPE_ORDER.map(t => `<option value="${t}" ${t === 'K' ? 'selected' : ''}>${esc(TYPES[t].name)}</option>`).join('')}</select>
+    <label class="f" for="ap-loc">Location</label>
+    <select id="ap-loc">${LOC_ORDER.map(l => `<option value="${l}">${esc(LOCS[l])}</option>`).join('')}</select>
+    <label class="f" for="ap-date">Go-live date</label>
+    <input id="ap-date" type="date" min="2026-12-01" max="${WORK_END}" value="2027-01-08">
+    <label class="f" for="ap-n">How many?</label>
+    <input id="ap-n" type="number" inputmode="numeric" min="1" max="30" value="1">
+    <p id="ap-prev" style="font-weight:700"></p>
+    <div class="row"><button class="btn" data-r="0">Cancel</button><button class="btn primary" data-r="1">Add</button></div>`);
+  const prevText = () => {
+    const t = $('#ap-type').value, l = $('#ap-loc').value;
+    const n = Math.max(1, Math.min(30, parseInt($('#ap-n').value, 10) || 1));
+    const s = nextNum(l, t);
+    const a = `${l}-${t}${pad2(s)}`, b = `${l}-${t}${pad2(s + n - 1)}`;
+    const total = points.length + n;
+    $('#ap-prev').innerHTML = `Will add ${esc(n === 1 ? a : a + ' to ' + b)}.<br>Total points will be ${total}` +
+      (total > ISP_LINES ? ` <span style="color:var(--bad)">(over ${ISP_LINES} ISP lines – ask ISP for ${total - ISP_LINES} more)</span>` : '');
+  };
+  ['ap-type', 'ap-loc', 'ap-n'].forEach(id => $('#' + id).addEventListener('input', prevText));
+  prevText();
+  m.onclick = async e => {
+    const b = e.target.closest('[data-r]');
+    if (!b) { if (e.target === m) closeModal(); return; }
+    if (b.dataset.r === '0') { closeModal(); return; }
+    const t = $('#ap-type').value, l = $('#ap-loc').value, d = $('#ap-date').value;
+    const n = Math.max(1, Math.min(30, parseInt($('#ap-n').value, 10) || 1));
+    if (!TYPES[t] || !LOCS[l] || !/^\d{4}-\d{2}-\d{2}$/.test(d)) { toast('Please pick type, location and date'); return; }
+    const s = nextNum(l, t);
+    const created = [];
+    for (let i = 0; i < n; i++) created.push(newPoint(l, t, s + i, d, true));
+    try {
+      await runTx(['points'], tx => created.forEach(p => tx.objectStore('points').put(p)));
+      points.push(...created);
+      writeMirror(); flashSaved();
+      closeModal();
+      toast(`Added ${created.length} point${created.length > 1 ? 's' : ''}: ${created[0].id}${created.length > 1 ? ' – ' + created[created.length - 1].id : ''}` +
+        (points.length > ISP_LINES ? ` · ⚠ ${points.length} > ${ISP_LINES} ISP lines` : ''), 4500);
+      lastListOrder = [];
+      render();
+    } catch (err) { showSaveError(err); }
+  };
+}
+async function deletePoint(p) {
+  if (!await confirmBox(`Remove ${p.id}?`, 'This removes the point, its photos and its history from this phone. This cannot be undone.', 'Remove', true)) return;
+  const hist = await getByIndex('history', 'pointId', p.id);
+  await runTx(['points', 'photos', 'history'], t => {
+    t.objectStore('points').delete(p.id);
+    p.photos.forEach(ph => t.objectStore('photos').delete(ph));
+    hist.forEach(h => t.objectStore('history').delete(h.key));
+  });
+  points = points.filter(x => x.id !== p.id);
+  lastListOrder = lastListOrder.filter(x => x !== p.id);
+  writeMirror();
+  toast(`${p.id} removed`);
+  location.hash = '#/list';
+}
+
+/* ---------------- Daily round ---------------- */
+async function startRound() {
+  const today = todayIST();
+  const again = meta.roundDate === today;
+  const ok = await confirmBox("Start today's round?",
+    `<p>${again ? '<b>You already started a round today.</b> Doing it again clears today\'s ticks again.</p><p>' : ''}
+     This <b>clears the daily checks</b> (Internet live, Power OK, Charging working, Speed/coverage OK, Line live, Speed OK)
+     and today's speed readings on all ${points.length} points.</p>
+     <p>Installation ticks, problem flags, notes, photos and GPS are kept. Earlier days stay in each point's history.</p>`,
+    'Start round');
+  if (!ok) return;
+  flushSaves();
+  points.forEach(p => {
+    CHECKS[p.type].forEach(c => { if (c.daily) p.checks[c.k] = false; });
+    p.speed = null;
+    p.updated = nowISO();
+  });
+  try {
+    await runTx(['points', 'history', 'meta'], t => {
+      points.forEach(p => {
+        t.objectStore('points').put(p);
+        t.objectStore('history').put(snapshot(p, today, false));
+      });
+      t.objectStore('meta').put({ k: 'roundDate', v: today });
+    });
+    meta.roundDate = today;
+    writeMirror(); flashSaved();
+    toast(`Round started for ${fmtDay(today)}. Go and re-check each point.`, 4000);
+    render();
+  } catch (e) { showSaveError(e); }
+}
+
+/* ---------------- Map ---------------- */
+function distM(a, b) {
+  const R = 6371000, toR = x => x * Math.PI / 180;
+  const dLat = toR(b.lat - a.lat), dLng = toR(b.lng - a.lng);
+  const s = Math.sin(dLat / 2) ** 2 + Math.cos(toR(a.lat)) * Math.cos(toR(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+function bearing(a, b) {
+  const toR = x => x * Math.PI / 180;
+  const y = Math.sin(toR(b.lng - a.lng)) * Math.cos(toR(b.lat));
+  const x = Math.cos(toR(a.lat)) * Math.sin(toR(b.lat)) - Math.sin(toR(a.lat)) * Math.cos(toR(b.lat)) * Math.cos(toR(b.lng - a.lng));
+  const deg = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(deg / 45) % 8];
+}
+function fmtDist(m) { return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`; }
+
+function renderMap(v) {
+  setTitle('Map');
+  const withGps = points.filter(p => p.gps);
+  v.innerHTML = `<div id="mapnote"></div>
+    <div id="map" aria-label="Map of points"></div>
+    <div class="legend" style="margin:6px 0 0">${STATUS_ORDER.map(s => `<span><i style="background:${STATUS[s].color};border-radius:50%"></i>${esc(STATUS[s].l)}</span>`).join('')}</div>
+    <p class="small muted">${withGps.length} of ${points.length} points have a saved location.</p>
+    <h2>Nearest to me</h2>
+    <button class="btn block" data-act="near">📍 Find my location &amp; sort by distance</button>
+    <ul class="list" id="nearlist" style="margin-top:10px"></ul>`;
+  renderNearList();
+  if (typeof L === 'undefined') { mapFallback('Map could not load. Showing the list sorted by distance instead.'); return; }
+
+  const map = L.map('map', { zoomControl: true, attributionControl: true });
+  currentMap = map;
+  let loaded = 0, errors = 0;
+  const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, crossOrigin: 'anonymous',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  });
+  tiles.on('tileload', () => { loaded++; });
+  tiles.on('tileerror', () => { errors++; });
+  tiles.addTo(map);
+  withGps.forEach(p => {
+    const st = statusOf(p);
+    L.circleMarker([p.gps.lat, p.gps.lng], { radius: 11, color: '#ffffff', weight: 3, fillColor: STATUS[st].color, fillOpacity: 1 })
+      .addTo(map)
+      .bindPopup(`<b>${esc(p.id)}</b><br>${esc(LOCS[p.loc])} · ${esc(TYPES[p.type].name)}<br>${badge(st)}
+        ${p.note ? `<br><span>${esc(p.note.slice(0, 80))}</span>` : ''}
+        <br><a class="btn primary" href="#/point/${encodeURIComponent(p.id)}">Open</a>`);
+  });
+  if (myPos) L.circleMarker([myPos.lat, myPos.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1565c0', fillOpacity: 1 }).addTo(map).bindPopup('You are here').bringToBack();
+  if (withGps.length) {
+    map.fitBounds(L.latLngBounds(withGps.map(p => [p.gps.lat, p.gps.lng])).pad(0.2), { maxZoom: 17 });
+  } else {
+    map.setView([21.74, 88.12], 10); // Sagar Island area
+  }
+  setTimeout(() => map.invalidateSize(), 200);
+  const check = () => {
+    if (currentMap !== map) return;
+    if (loaded === 0) mapFallback(navigator.onLine === false
+      ? 'You are offline, so map tiles cannot load. Pins still show positions. Use the list below (sorted by distance).'
+      : 'Map tiles are not loading (weak network). Pins still show positions. Use the list below (sorted by distance).');
+  };
+  setTimeout(check, navigator.onLine === false ? 2500 : 9000);
+}
+function mapFallback(msg) {
+  const n = $('#mapnote');
+  if (n) n.innerHTML = `<div class="banner" style="margin:0 0 10px">${esc(msg)}</div>`;
+  if (!myPos) findNear();
+}
+function renderNearList() {
+  const box = $('#nearlist'); if (!box) return;
+  const withGps = points.filter(p => p.gps);
+  let list;
+  if (myPos) list = withGps.map(p => ({ p, d: distM(myPos, p.gps), b: bearing(myPos, p.gps) })).sort((a, b) => a.d - b.d);
+  else list = withGps.slice().sort(cmpPoints).map(p => ({ p }));
+  box.innerHTML = (myPos ? `<li class="small muted" style="margin-bottom:6px">Your position: ±${Math.round(myPos.acc)} m, ${esc(fmtTime(myPos.at))}</li>` : '') +
+    (list.length ? list.slice(0, 60).map(({ p, d, b }) => `<li><a class="item ${statusOf(p) === 'problem' ? 'problem' : ''}" href="#/point/${encodeURIComponent(p.id)}">
+      <div><div class="id">${esc(p.id)}</div><div class="sub">${esc(LOCS[p.loc])}${d != null ? ` · <b>${esc(fmtDist(d))} ${esc(b)}</b>` : ''}</div></div>${badge(statusOf(p))}</a></li>`).join('')
+      : '<li class="empty">No points have a saved location yet. Open a point and tap "Save my current location".</li>');
+}
+async function findNear(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Getting GPS fix…'; }
+  try {
+    await getPosition();
+    renderNearList();
+    if (currentMap) L.circleMarker([myPos.lat, myPos.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1565c0', fillOpacity: 1 }).addTo(currentMap).bindPopup('You are here').bringToBack();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+  if (btn) { btn.disabled = false; btn.innerHTML = '📍 Find my location &amp; sort by distance'; }
+}
+
+/* ---------------- Reports ---------------- */
+function buildReport() {
+  const today = todayIST();
+  const c = countStatus(points);
+  const checked = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === today).length;
+  const L1 = [];
+  L1.push('*Gangasagar Mela 2027 – Wi-Fi / Charging Kiosk / LED Line Status*');
+  L1.push(`Date: ${fmtDayY(today)}, ${fmtTime(nowISO())} IST`);
+  L1.push('');
+  L1.push(`Total points: ${c.total}${c.total > ISP_LINES ? ` (⚠ over ${ISP_LINES} ISP lines)` : ''}`);
+  L1.push(`All OK: ${c.ok} | Pending: ${c.pending} | Problems: ${c.problem} | Not live yet: ${c.notlive}`);
+  L1.push(`Checked today: ${checked}/${c.total}`);
+  TYPE_ORDER.forEach(t => {
+    const tc = countStatus(points.filter(p => p.type === t));
+    if (tc.total) L1.push(`${TYPES[t].plural}: ${tc.ok}/${tc.total} OK${tc.problem ? `, ${tc.problem} problem` : ''}${tc.notlive ? `, ${tc.notlive} not live` : ''}`);
+  });
+  L1.push('');
+  L1.push('*Progress by location*');
+  LOC_ORDER.forEach(loc => {
+    const lc = countStatus(points.filter(p => p.loc === loc));
+    if (!lc.total) return;
+    const pct = Math.round(lc.ok / lc.total * 100);
+    L1.push(`${LOCS[loc]}: ${lc.ok}/${lc.total} OK (${pct}%)` +
+      (lc.problem ? `, ${lc.problem} problem` : '') + (lc.pending ? `, ${lc.pending} pending` : '') + (lc.notlive ? `, ${lc.notlive} not live` : ''));
+  });
+  const probs = points.filter(p => p.problem).sort(cmpPoints);
+  L1.push('');
+  L1.push(`*Problems (${probs.length})*`);
+  if (!probs.length) L1.push('None');
+  probs.forEach((p, i) => {
+    const notOk = CHECKS[p.type].filter(ch => !p.checks[ch.k]).map(ch => ch.l);
+    L1.push(`${i + 1}. ${p.id} (${LOCS[p.loc]}, ${TYPES[p.type].name})` +
+      (p.note ? ` – ${p.note.replace(/\s+/g, ' ').trim()}` : '') +
+      (notOk.length ? ` [Not OK: ${notOk.join(', ')}]` : ''));
+  });
+  L1.push('');
+  L1.push('— Site Supervisor, PHE Dte, South 24 Pgs Mech. Division');
+  return L1.join('\n');
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.top = '-1000px';
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    let ok = false; try { ok = document.execCommand('copy'); } catch (__) { /* ignore */ }
+    ta.remove(); return ok;
+  }
+}
+async function shareReport() {
+  const text = buildReport();
+  if (navigator.share) {
+    try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  toast(await copyText(text) ? 'Report copied. Open WhatsApp and paste it.' : 'Could not copy. Select the text below and copy it.', 4000);
+}
+function download(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+async function shareFile(blob, filename) {
+  const file = new File([blob], filename, { type: blob.type });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: filename }); return 'shared'; } catch (e) {
+      if (e.name === 'AbortError') return 'cancelled';
+    }
+  }
+  download(blob, filename);
+  return 'downloaded';
+}
+function csvCell(v) {
+  let s = v == null ? '' : String(v);
+  if (/^[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s; // stop Excel formulas
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+function allCheckDefs() {
+  const seen = new Map();
+  TYPE_ORDER.forEach(t => CHECKS[t].forEach(c => { if (!seen.has(c.k)) seen.set(c.k, c.l); }));
+  return Array.from(seen, ([k, l]) => ({ k, l }));
+}
+function buildCSV() {
+  const defs = allCheckDefs();
+  const head = ['ID', 'Type', 'Location', 'Go-live', 'Status', ...defs.map(d => d.l), 'Not working', 'Speed (Mbps)', 'Note',
+    'Latitude', 'Longitude', 'GPS accuracy (m)', 'Last checked (IST)', 'Photos', 'Added later'];
+  const rows = points.slice().sort(cmpPoints).map(p => {
+    const keys = CHECKS[p.type].map(c => c.k);
+    return [p.id, TYPES[p.type].name, LOCS[p.loc], fmtDayY(p.goLive), STATUS[statusOf(p)].l,
+      ...defs.map(d => keys.includes(d.k) ? (p.checks[d.k] ? 'Yes' : 'No') : ''),
+      p.problem ? 'Yes' : 'No', p.speed == null ? '' : p.speed, p.note,
+      p.gps ? p.gps.lat.toFixed(6) : '', p.gps ? p.gps.lng.toFixed(6) : '', p.gps ? Math.round(p.gps.acc) : '',
+      p.lastChecked ? fmtDateTime(p.lastChecked) : '', p.photos.length, p.added ? 'Yes' : 'No'];
+  });
+  return '\ufeff' + [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n');
+}
+async function buildHistoryCSV() {
+  const defs = allCheckDefs();
+  const recs = (await getAll('history')).sort((a, b) => a.date.localeCompare(b.date) || a.pointId.localeCompare(b.pointId));
+  const head = ['Date', 'ID', 'Status', ...defs.map(d => d.l), 'Not working', 'Speed (Mbps)', 'Note', 'Re-checked that day'];
+  const rows = recs.map(r => {
+    const p = byId(r.pointId);
+    const keys = p ? CHECKS[p.type].map(c => c.k) : Object.keys(r.checks);
+    return [fmtDayY(r.date), r.pointId, STATUS[r.status] ? STATUS[r.status].l : r.status,
+      ...defs.map(d => keys.includes(d.k) ? (r.checks[d.k] ? 'Yes' : 'No') : ''),
+      r.problem ? 'Yes' : 'No', r.speed == null ? '' : r.speed, r.note, r.checked ? 'Yes' : 'No'];
+  });
+  return '\ufeff' + [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n');
+}
+
+/* Backup / restore */
+function blobToDataURL(blob) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
+}
+function dataURLToBlob(dataUrl) {
+  const m = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(dataUrl);
+  if (!m) throw new Error('Bad photo data in backup');
+  const bin = m[2] ? atob(m[3]) : decodeURIComponent(m[3]);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: m[1] || 'image/jpeg' });
+}
+async function prepareBackup(btn) {
+  flushSaves();
+  btn.disabled = true; btn.textContent = 'Preparing backup…';
+  try {
+    const [pts, hist, photos, metas] = await Promise.all([getAll('points'), getAll('history'), getAll('photos'), getAll('meta')]);
+    const ph = [];
+    for (const r of photos) ph.push({ id: r.id, pointId: r.pointId, at: r.at, data: await blobToDataURL(r.blob) });
+    const data = { app: APP_ID, format: 1, exportedAt: nowISO(), points: pts, history: hist, photos: ph,
+      meta: metas.filter(m => m.k !== 'lastBackup') };
+    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+    const p = istParts(new Date());
+    preparedBackup = { blob, name: `sagar-mela-2027-backup-${p.year}-${p.month}-${p.day}-${p.hour}${p.minute}.json`, photos: ph.length };
+    btn.textContent = 'Make backup file';
+    btn.disabled = false;
+    const box = $('#backupready');
+    if (box) box.innerHTML = `<div class="banner" style="margin:10px 0"><span>Backup ready: ${pts.length} points, ${ph.length} photos,
+      ${(blob.size / 1048576).toFixed(1)} MB.</span></div>
+      <button class="btn primary block" data-act="save-backup">Save / send backup file</button>
+      <p class="small muted">Tip: choose "Save to Files" (On My iPhone or iCloud Drive), or send it to yourself on WhatsApp / Google Drive.</p>`;
+  } catch (e) {
+    console.error(e);
+    btn.disabled = false; btn.textContent = 'Make backup file';
+    toast('⚠ Backup failed: ' + (e.message || e), 5000);
+  }
+}
+async function saveBackup() {
+  if (!preparedBackup) return;
+  const r = await shareFile(preparedBackup.blob, preparedBackup.name);
+  if (r !== 'cancelled') {
+    await setMeta('lastBackup', nowISO());
+    renderBanners();
+    const lb = $('#lastbackup'); if (lb) lb.textContent = fmtDateTime(meta.lastBackup);
+    toast('Backup saved ✓');
+  }
+}
+async function restoreBackup(file) {
+  if (!file) return;
+  let data;
+  try { data = JSON.parse(await file.text()); } catch (e) { toast('⚠ This is not a valid backup file.', 5000); return; }
+  if (!data || data.app !== APP_ID || !Array.isArray(data.points)) { toast('⚠ This file is not a Sagar Mela 2027 backup.', 5000); return; }
+  const idRe = /^[A-Z]{3}-[KWL]\d{2,3}$/;
+  const pts = data.points.filter(p => p && idRe.test(p.id) && LOCS[p.loc] && TYPES[p.type] && /^\d{4}-\d{2}-\d{2}$/.test(p.goLive))
+    .map(p => ({
+      id: p.id, loc: p.loc, type: p.type, num: Number(p.num) || parseInt(p.id.slice(5), 10), goLive: p.goLive,
+      checks: (p.checks && typeof p.checks === 'object') ? Object.fromEntries(CHECKS[p.type].map(c => [c.k, !!p.checks[c.k]])) : {},
+      problem: !!p.problem, note: typeof p.note === 'string' ? p.note : '',
+      speed: typeof p.speed === 'number' && isFinite(p.speed) ? p.speed : null,
+      photos: Array.isArray(p.photos) ? p.photos.filter(x => typeof x === 'string').slice(0, MAX_PHOTOS) : [],
+      gps: p.gps && isFinite(p.gps.lat) && isFinite(p.gps.lng) ? { lat: +p.gps.lat, lng: +p.gps.lng, acc: +p.gps.acc || 0, at: String(p.gps.at || '') } : null,
+      lastChecked: p.lastChecked || null, added: !!p.added, created: p.created || nowISO(), updated: p.updated || nowISO()
+    }));
+  if (!pts.length) { toast('⚠ Backup has no valid points.', 5000); return; }
+  const photos = Array.isArray(data.photos) ? data.photos : [];
+  const ok = await confirmBox('Restore backup?',
+    `<p>Backup from <b>${esc(data.exportedAt ? fmtDateTime(data.exportedAt) : 'unknown date')}</b>:
+     ${pts.length} points, ${photos.length} photos.</p>
+     <p><b>All data on this phone will be replaced</b> by this backup.</p>`, 'Replace & restore', true);
+  if (!ok) return;
+  try {
+    const photoRecs = [];
+    for (const ph of photos) {
+      if (!ph || typeof ph.id !== 'string' || typeof ph.data !== 'string') continue;
+      photoRecs.push({ id: ph.id, pointId: String(ph.pointId || ''), at: ph.at || nowISO(), blob: dataURLToBlob(ph.data) });
+    }
+    const photoIds = new Set(photoRecs.map(r => r.id));
+    pts.forEach(p => { p.photos = p.photos.filter(id => photoIds.has(id)); });
+    const hist = (Array.isArray(data.history) ? data.history : []).filter(h => h && idRe.test(h.pointId) && /^\d{4}-\d{2}-\d{2}$/.test(h.date))
+      .map(h => ({ key: `${h.pointId}|${h.date}`, pointId: h.pointId, date: h.date, checks: h.checks || {}, problem: !!h.problem,
+        note: typeof h.note === 'string' ? h.note : '', speed: typeof h.speed === 'number' ? h.speed : null,
+        status: STATUS[h.status] ? h.status : 'pending', checked: !!h.checked, at: h.at || nowISO() }));
+    const metas = (Array.isArray(data.meta) ? data.meta : []).filter(m => m && ['seeded', 'roundDate'].includes(m.k));
+    await runTx(['points', 'history', 'photos', 'meta'], t => {
+      ['points', 'history', 'photos'].forEach(s => t.objectStore(s).clear());
+      pts.forEach(p => t.objectStore('points').put(p));
+      hist.forEach(h => t.objectStore('history').put(h));
+      photoRecs.forEach(r => t.objectStore('photos').put(r));
+      metas.forEach(m => t.objectStore('meta').put({ k: m.k, v: m.v }));
+    });
+    points = pts;
+    metas.forEach(m => { meta[m.k] = m.v; });
+    lastListOrder = [];
+    writeMirror();
+    toast(`Restored ${pts.length} points and ${photoRecs.length} photos ✓`, 4000);
+    render();
+  } catch (e) {
+    console.error(e);
+    toast('⚠ Restore failed: ' + (e.message || e) + '. Your old data was not changed.', 6000);
+  }
+}
+
+async function renderReports(v) {
+  setTitle('Reports');
+  const text = buildReport();
+  v.innerHTML = `
+    <h2 style="margin-top:0">Today's report</h2>
+    <button class="btn primary block" data-act="share-report">Share today's report (WhatsApp)</button>
+    <div class="row" style="margin-top:8px"><button class="btn" data-act="copy-report">Copy text</button></div>
+    <details style="margin-top:10px"><summary style="min-height:48px;display:flex;align-items:center;font-weight:700">Preview report</summary>
+      <pre class="report">${esc(text)}</pre></details>
+
+    <h2>Excel</h2>
+    <div class="row">
+      <button class="btn" data-act="csv">Export CSV (all points)</button>
+      <button class="btn" data-act="csv-hist">Export history CSV</button>
+    </div>
+
+    <h2>Backup</h2>
+    <p class="small">Last backup: <b id="lastbackup">${meta.lastBackup ? esc(fmtDateTime(meta.lastBackup)) : 'never'}</b>.
+      Make one every evening and keep it in Files / Google Drive / WhatsApp.</p>
+    <button class="btn primary block" data-act="make-backup">Make backup file</button>
+    <div id="backupready"></div>
+    <label class="btn block" style="margin-top:10px">Restore from backup file…
+      <input type="file" id="restorein" accept="application/json,.json" style="display:none"></label>
+
+    <h2>Daily round &amp; points</h2>
+    <div class="row">
+      <button class="btn" data-act="start-round">Start today's round</button>
+      <button class="btn" data-act="add-points">+ Add kiosk</button>
+    </div>
+
+    <h2>Phone storage</h2>
+    <p class="small" id="storageinfo">Checking…</p>
+    <p><a class="btn block" href="help.html">Staff guide / help</a></p>
+    <p class="small muted">Sagar Mela 2027 tracker · data stays on this phone only.</p>`;
+  $('#restorein').addEventListener('change', e => { restoreBackup(e.target.files[0]); e.target.value = ''; });
+  const si = $('#storageinfo');
+  try {
+    const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
+    const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
+    const nPh = points.reduce((s, p) => s + p.photos.length, 0);
+    if (si) si.innerHTML = `${nPh} photos stored. ` + (est ? `Using ${(est.usage / 1048576).toFixed(1)} MB${est.quota ? ` of about ${(est.quota / 1048576 / 1024).toFixed(1)} GB available` : ''}. ` : '') +
+      (persisted ? '✓ Storage is marked permanent.' : 'Storage not yet marked permanent (normal on iPhone until the app is on the Home Screen).');
+  } catch (_) { if (si) si.textContent = ''; }
+}
+
+/* ---------------- Event delegation ---------------- */
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  const pid = $('#view').dataset.pid;
+  const p = route().view === 'point' ? byId(pid) : null;
+  switch (act) {
+    case 'tog': {
+      if (!p) return;
+      const k = el.dataset.k;
+      p.checks[k] = !p.checks[k];
+      el.classList.toggle('on', p.checks[k]);
+      el.setAttribute('aria-pressed', p.checks[k]);
+      el.querySelector('.box').textContent = p.checks[k] ? '✓' : '';
+      await savePoint(p); refreshDetailStatus(p);
+      break;
+    }
+    case 'flag': {
+      if (!p) return;
+      p.problem = !p.problem;
+      el.classList.toggle('on', p.problem);
+      el.setAttribute('aria-pressed', p.problem);
+      el.querySelector('.box').textContent = p.problem ? '!' : '';
+      await savePoint(p); refreshDetailStatus(p);
+      if (p.problem && !p.note) { toast('Problem flagged. Add a note saying what is wrong.'); $('#note').focus(); }
+      break;
+    }
+    case 'gps': if (p) saveGps(p, el); break;
+    case 'del-photo': if (p) deletePhoto(p, el.dataset.ph); break;
+    case 'view-photo': viewPhoto(el.dataset.src); break;
+    case 'del-point': if (p) deletePoint(p); break;
+    case 'ftype': filters.type = el.dataset.v; renderListItems(); break;
+    case 'filter-status':
+      filters.type = 'all'; filters.loc = 'all'; filters.q = ''; filters.status = el.dataset.st; lastListOrder = []; break;
+    case 'filter-loc':
+      filters.type = 'all'; filters.status = 'all'; filters.q = ''; filters.loc = el.dataset.loc; lastListOrder = []; break;
+    case 'start-round': startRound(); break;
+    case 'add-points': addPointsDialog(); break;
+    case 'goto-backup':
+      if (route().view !== 'reports') location.hash = '#/reports';
+      setTimeout(() => { const b = $('[data-act=make-backup]'); if (b) { b.scrollIntoView({ block: 'center' }); prepareBackup(b); } }, 150);
+      break;
+    case 'share-report': shareReport(); break;
+    case 'copy-report': toast(await copyText(buildReport()) ? 'Report copied ✓' : 'Could not copy'); break;
+    case 'csv': {
+      const p2 = istParts(new Date());
+      const r = await shareFile(new Blob([buildCSV()], { type: 'text/csv' }), `sagar-mela-2027-points-${p2.year}-${p2.month}-${p2.day}.csv`);
+      if (r !== 'cancelled') toast('CSV ready ✓');
+      break;
+    }
+    case 'csv-hist': {
+      const p2 = istParts(new Date());
+      const csv = await buildHistoryCSV();
+      const r = await shareFile(new Blob([csv], { type: 'text/csv' }), `sagar-mela-2027-history-${p2.year}-${p2.month}-${p2.day}.csv`);
+      if (r !== 'cancelled') toast('History CSV ready ✓');
+      break;
+    }
+    case 'make-backup': prepareBackup(el); break;
+    case 'save-backup': saveBackup(); break;
+    case 'near': findNear(el); break;
+    case 'do-update':
+      if (swReg && swReg.waiting) { flushSaves(); updateRequested = true; swReg.waiting.postMessage('skipWaiting'); }
+      break;
+    default: break;
+  }
+});
+window.addEventListener('hashchange', render);
+
+/* ---------------- Service worker ---------------- */
+function setupSW() {
+  if (!('serviceWorker' in navigator)) return;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (updateRequested) { updateRequested = false; location.reload(); }
+  });
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    swReg = reg;
+    if (reg.waiting) renderBanners();
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      if (w) w.addEventListener('statechange', () => { if (w.state === 'installed' && navigator.serviceWorker.controller) renderBanners(); });
+    });
+  }).catch(err => console.warn('SW registration failed', err));
+}
+
+/* ---------------- Start-up ---------------- */
+async function init() {
+  try { db = await openDB(); } catch (e) {
+    $('#view').innerHTML = `<div class="banner danger">Cannot open storage on this phone (${esc(e.message)}).
+      If you are in Private Browsing, switch it off. Then reopen the app.</div>`;
+    return;
+  }
+  (await getAll('meta')).forEach(m => { meta[m.k] = m.v; });
+  points = await getAll('points');
+  if (!points.length) {
+    let mirror = null;
+    try { mirror = JSON.parse(localStorage.getItem('sm2027_mirror') || 'null'); } catch (_) { /* ignore */ }
+    if (meta.seeded && Array.isArray(mirror) && mirror.length) {
+      points = mirror; // database was lost but the safety copy survived
+      points.forEach(p => { p.photos = []; });
+      await runTx(['points'], t => points.forEach(p => t.objectStore('points').put(p)));
+      toast('Data recovered from safety copy (photos could not be recovered).', 6000);
+    } else {
+      points = seedPoints();
+      await runTx(['points', 'meta'], t => {
+        points.forEach(p => t.objectStore('points').put(p));
+        t.objectStore('meta').put({ k: 'seeded', v: nowISO() });
+      });
+      meta.seeded = nowISO();
+    }
+    writeMirror();
+  }
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persisted().then(p => p || navigator.storage.persist()).catch(() => {});
+  }
+  render();
+  setupSW();
+  // Re-check banners every few minutes (new day / backup reminder)
+  setInterval(renderBanners, 5 * 60 * 1000);
+}
+init();
