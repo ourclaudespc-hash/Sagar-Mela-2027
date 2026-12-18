@@ -1,8 +1,8 @@
 /* Service worker: keeps the whole app available offline. Bump VERSION when files change. */
-const VERSION = 'sm2027-v1.1.0';
+const VERSION = 'sm2027-v1.2.0';
 const SHELL_CACHE = 'shell-' + VERSION;
 const TILE_CACHE = 'osm-tiles-v1';
-const MAX_TILES = 1500;
+const MAX_TILES = 2500;
 const SHELL = [
   './',
   'index.html',
@@ -54,14 +54,16 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
 
   // Map tiles: use cached copy first, otherwise fetch and keep a copy.
-  if (url.hostname === 'tile.openstreetmap.org') {
+  if (url.hostname === 'tile.openstreetmap.org' ||
+      (url.hostname === 'server.arcgisonline.com' && url.pathname.includes('/MapServer/tile/'))) {
     event.respondWith((async () => {
       const cache = await caches.open(TILE_CACHE);
       const hit = await cache.match(req);
       if (hit) return hit;
       try {
         const res = await fetch(req);
-        if (res.ok) { cache.put(req, res.clone()); if (Math.random() < 0.05) trimTiles(); }
+        // satellite tiles come back "opaque" (no CORS), which can still be cached and shown
+        if (res.ok || res.type === 'opaque') { cache.put(req, res.clone()); if (Math.random() < 0.05) trimTiles(); }
         return res;
       } catch (e) {
         return new Response('', { status: 504, statusText: 'offline' });

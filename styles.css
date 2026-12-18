@@ -252,3 +252,8 @@ label.f { display: block; font-weight: 700; margin: 12px 0 4px; }
 pre.report { white-space: pre-wrap; word-break: break-word; background: var(--bg2); padding: 12px; border-radius: var(--radius); font-size: 15px; border: 1px solid var(--line); }
 hr { border: 0; border-top: 2px solid var(--line); margin: 20px 0; }
 .help p, .help li { margin: 6px 0; }
+
+/* Map / Satellite switch: big enough for a thumb */
+.leaflet-control-layers-expanded { padding: 6px 10px; font-size: 16px; color: #000; background: #fff; border-radius: 10px; }
+.leaflet-control-layers-base label { display: flex; align-items: center; min-height: 40px; gap: 6px; font-weight: 700; }
+.leaflet-control-layers-selector { width: 22px; height: 22px; margin: 0; }

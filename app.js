@@ -800,13 +800,34 @@ function renderMap(v) {
   const map = L.map('map', { zoomControl: true, attributionControl: true });
   currentMap = map;
   let loaded = 0, errors = 0;
-  const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  const street = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19, crossOrigin: 'anonymous',
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   });
-  tiles.on('tileload', () => { loaded++; });
-  tiles.on('tileerror', () => { errors++; });
-  tiles.addTo(map);
+  const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
+  const imagery = () => L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19, maxNativeZoom: 18,
+    attribution: 'Imagery &copy; Esri, Maxar, Earthstar Geographics'
+  });
+  const sat = imagery();
+  const satLabels = L.layerGroup([imagery(), L.tileLayer(ESRI + 'Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19, maxNativeZoom: 18
+  })]);
+  const bases = { 'Map': street, 'Satellite': sat, 'Satellite + names': satLabels };
+  const watch = layer => {
+    const each = l => { if (l.on) { l.on('tileload', () => { loaded++; }); l.on('tileerror', () => { errors++; }); } };
+    if (layer.eachLayer) layer.eachLayer(each); else each(layer);
+  };
+  Object.values(bases).forEach(watch);
+  let chosen = 'Map';
+  try { chosen = localStorage.getItem('sm2027_maplayer') || 'Map'; } catch (_) { /* ignore */ }
+  (bases[chosen] || street).addTo(map);
+  L.control.layers(bases, null, { collapsed: false, position: 'topright' }).addTo(map);
+  map.on('baselayerchange', e => {
+    try { localStorage.setItem('sm2027_maplayer', e.name); } catch (_) { /* ignore */ }
+  });
+  // drawn first, so the point pins sit on top of it
+  if (myPos) L.circleMarker([myPos.lat, myPos.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1565c0', fillOpacity: 1 }).addTo(map).bindPopup('You are here');
   withGps.forEach(p => {
     const st = statusOf(p);
     L.circleMarker([p.gps.lat, p.gps.lng], { radius: 11, color: '#ffffff', weight: 3, fillColor: STATUS[st].color, fillOpacity: 1 })
@@ -815,7 +836,6 @@ function renderMap(v) {
         ${p.note ? `<br><span>${esc(p.note.slice(0, 80))}</span>` : ''}
         <br><a class="btn primary" href="#/point/${encodeURIComponent(p.id)}">Open</a>`);
   });
-  if (myPos) L.circleMarker([myPos.lat, myPos.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#1565c0', fillOpacity: 1 }).addTo(map).bindPopup('You are here').bringToBack();
   if (withGps.length) {
     map.fitBounds(L.latLngBounds(withGps.map(p => [p.gps.lat, p.gps.lng])).pad(0.2), { maxZoom: 17 });
   } else {
