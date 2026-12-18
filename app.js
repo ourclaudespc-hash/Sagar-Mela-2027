@@ -538,7 +538,8 @@ function renderGps(p) {
     <b>Lat, Lng</b><span>${esc(g.lat.toFixed(6))}, ${esc(g.lng.toFixed(6))}</span>
     <b>Accuracy</b><span>±${esc(Math.round(g.acc))} m</span>
     <b>Saved</b><span>${esc(fmtDateTime(g.at))}</span></div>
-    <a class="small" href="https://maps.apple.com/?q=${encodeURIComponent(g.lat + ',' + g.lng)}" target="_blank" rel="noopener">Open in Maps (needs internet)</a></div>`;
+    <a class="small" href="https://maps.apple.com/?q=${encodeURIComponent(g.lat + ',' + g.lng)}" target="_blank" rel="noopener">Open in Maps (needs internet)</a>
+    <button class="btn block" style="margin-top:8px;border-color:var(--bad);color:var(--bad)" data-act="clear-gps">✕ Remove saved location</button></div>`;
 }
 async function renderPhotos(p) {
   const box = $('#photos'); if (!box) return;
@@ -669,6 +670,15 @@ async function saveGps(p, btn) {
     toast(`Location saved (±${Math.round(pos.acc)} m)`);
   } catch (e) { toast('⚠ ' + e.message, 6000); }
   btn.disabled = false; btn.textContent = '📍 Save my current location';
+}
+
+async function clearGps(p) {
+  if (!p.gps) return;
+  if (!await confirmBox('Remove saved location?',
+    `<p>The location saved on ${esc(fmtDateTime(p.gps.at))} will be removed from <b>${esc(p.id)}</b>, and its pin will disappear from the map.</p>
+     <p>Then stand at the right place and tap "Save my current location" again.</p>`, 'Remove', true)) return;
+  p.gps = null;
+  if (await savePoint(p)) { renderGps(p); toast(`Location removed from ${p.id}`); }
 }
 
 /* ---------------- Add points ---------------- */
@@ -1290,6 +1300,7 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'gps': if (p) saveGps(p, el); break;
+    case 'clear-gps': if (p) clearGps(p); break;
     case 'del-photo': if (p) deletePhoto(p, el.dataset.ph); break;
     case 'view-photo': viewPhoto(el.dataset.src); break;
     case 'del-point': if (p) deletePoint(p); break;
