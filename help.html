@@ -58,6 +58,30 @@ use <b>Find my location &amp; sort by distance</b> to get the nearest points as 
 <li>After 6 pm a red <b>backup</b> reminder appears. The app prepares the file by itself, so tap <b>Save backup</b> once →
 Save to Files, or send it to yourself on WhatsApp. Do this every day.</li>
 </ol>
+<h2>Google Drive auto-backup (one-time setup, by the supervisor)</h2>
+<p>When this is on, every change is saved by itself into the folder <b>Sagar Mela 2027 Backups</b> in your Google Drive,
+about 30 seconds after the change. With no internet, it waits and saves as soon as signal comes back. Photos are uploaded too.</p>
+<p>Setup takes about 10 minutes. It is easiest on a computer; you only need the phone for steps 1 and 9.</p>
+<ol>
+<li>In the app: <b>Reports → Google Drive auto-backup → Send setup script</b>. Send it to yourself on WhatsApp Web or by email,
+so you can open it on the computer. (Or tap <b>Copy script</b> if you do the setup on the phone.)</li>
+<li>On the computer, go to <b>script.google.com</b> and sign in with the Google account whose Drive you want to use.</li>
+<li>Click <b>New project</b>. Delete everything in the editor, paste the whole script, and click the <b>Save</b> (disk) icon.
+Rename the project at the top to "Sagar Mela Backup".</li>
+<li>Click <b>Deploy</b> (top right) → <b>New deployment</b>.</li>
+<li>Click the gear next to "Select type" → <b>Web app</b>.</li>
+<li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>. Click <b>Deploy</b>.</li>
+<li>Click <b>Authorize access</b> → choose your account. Google shows "Google hasn't verified this app" because you wrote it yourself:
+click <b>Advanced</b> → <b>Go to Sagar Mela Backup (unsafe)</b> → <b>Allow</b>.</li>
+<li>Copy the <b>Web app URL</b> (it ends with <b>/exec</b>) and send it to your phone.</li>
+<li>In the app: paste it into <b>Web app URL</b> and tap <b>Test &amp; turn on</b>. The status should change to "✓ Up to date".</li>
+</ol>
+<p><b>New phone, or the app was deleted?</b> Install the app again. In <b>Reports → Google Drive auto-backup</b>,
+paste your script's key into <b>Key</b>. You find it at script.google.com → your project, on the line
+<code>const KEY = '…'</code>; copy only the letters and numbers between the quotes. Paste the same <b>Web app URL</b>
+and tap <b>Test &amp; turn on</b>. Then tap <b>Restore from Google Drive</b>. Nothing needs to change in the script.</p>
+<p>Keep the Web app URL private – together with the key in the script it gives access to the backup folder.</p>
+
 <h2>Undo a mistake (automatic safety copies)</h2>
 <p>Every hour while you work, the app saves a copy of all ticks, notes and GPS by itself (kept for 20 days).
 It also saves one just before "Start today's round" and before any restore.

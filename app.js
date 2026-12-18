@@ -217,6 +217,7 @@ let mirrorTimer = null;
 function writeMirror() {
   dataVer++;
   scheduleAutoSnap();
+  scheduleDriveSync();
   scheduleBgBackup();
   clearTimeout(mirrorTimer);
   mirrorTimer = setTimeout(() => {
@@ -399,7 +400,8 @@ function renderDash(v) {
     <a class="card stat bad" href="#/list" data-act="filter-status" data-st="problem"><div class="n">${c.problem}</div><div class="l">Problems</div></a>
     <a class="card stat nl" href="#/list" data-act="filter-status" data-st="notlive"><div class="n">${c.notlive}</div><div class="l">Not live yet</div></a>
   </div>
-  <p style="font-weight:700">Checked today: ${checkedToday} / ${points.length}${meta.roundDate === today ? ' · round started ✓' : ''}</p>`;
+  <p style="font-weight:700;margin-bottom:0">Checked today: ${checkedToday} / ${points.length}${meta.roundDate === today ? ' · round started ✓' : ''}</p>
+  <div id="drivedash">${driveDashHtml()}</div>`;
 
   h += '<h2>Progress by location</h2>';
   LOC_ORDER.forEach(loc => {
@@ -1026,7 +1028,7 @@ async function buildBackup() {
     const ph = [];
     for (const r of photos) ph.push({ id: r.id, pointId: r.pointId, at: r.at, data: await blobToDataURL(r.blob) });
     const data = { app: APP_ID, format: 1, exportedAt: nowISO(), points: pts, history: hist, photos: ph,
-      meta: metas.filter(m => m.k !== 'lastBackup' && m.k !== 'lastSnap') };
+      meta: metas.filter(m => ['seeded', 'roundDate'].includes(m.k)) }; // never export the Drive key
     const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
     const p = istParts(new Date());
     preparedBackup = { blob, ver, points: pts.length, photos: ph.length,
@@ -1085,6 +1087,11 @@ async function restoreBackup(file) {
   if (!file) return;
   let data;
   try { data = JSON.parse(await file.text()); } catch (e) { toast('⚠ This is not a valid backup file.', 5000); return; }
+  const photos = data && Array.isArray(data.photos) ? data.photos : [];
+  await restoreData(data, 'Backup', photos.length, async () => photos);
+}
+/* Replace all data with a backup. getPhotos() is only called after the person confirms. */
+async function restoreData(data, label, photoCount, getPhotos) {
   if (!data || data.app !== APP_ID || !Array.isArray(data.points)) { toast('⚠ This file is not a Sagar Mela 2027 backup.', 5000); return; }
   const idRe = /^[A-Z]{3}-[KWL]\d{2,3}$/;
   const pts = data.points.filter(p => p && idRe.test(p.id) && LOCS[p.loc] && TYPES[p.type] && /^\d{4}-\d{2}-\d{2}$/.test(p.goLive))
@@ -1098,13 +1105,14 @@ async function restoreBackup(file) {
       lastChecked: p.lastChecked || null, added: !!p.added, created: p.created || nowISO(), updated: p.updated || nowISO()
     }));
   if (!pts.length) { toast('⚠ Backup has no valid points.', 5000); return; }
-  const photos = Array.isArray(data.photos) ? data.photos : [];
   const ok = await confirmBox('Restore backup?',
-    `<p>Backup from <b>${esc(data.exportedAt ? fmtDateTime(data.exportedAt) : 'unknown date')}</b>:
-     ${pts.length} points, ${photos.length} photos.</p>
+    `<p>${esc(label)} from <b>${esc(data.exportedAt ? fmtDateTime(data.exportedAt) : 'unknown date')}</b>:
+     ${pts.length} points, ${photoCount} photos.</p>
      <p><b>All data on this phone will be replaced</b> by this backup.</p>`, 'Replace & restore', true);
   if (!ok) return;
   try {
+    toast('Restoring…', 60000);
+    const photos = (await getPhotos()) || [];
     const photoRecs = [];
     for (const ph of photos) {
       if (!ph || typeof ph.id !== 'string' || typeof ph.data !== 'string') continue;
@@ -1131,6 +1139,7 @@ async function restoreBackup(file) {
     writeMirror();
     toast(`Restored ${pts.length} points and ${photoRecs.length} photos ✓`, 4000);
     render();
+    return true;
   } catch (e) {
     console.error(e);
     toast('⚠ Restore failed: ' + (e.message || e) + '. Your old data was not changed.', 6000);
@@ -1161,6 +1170,11 @@ async function renderReports(v) {
     <label class="btn block" style="margin-top:10px">Restore from backup file…
       <input type="file" id="restorein" accept="application/json,.json" style="display:none"></label>
 
+    <h2>Google Drive auto-backup</h2>
+    <p class="small">When this is on, every change is saved to a folder called <b>Sagar Mela 2027 Backups</b> in your Google Drive
+      about 30 seconds later (or as soon as there is internet). Photos are uploaded too.</p>
+    <div id="drivebox"></div>
+
     <h2>Automatic safety copies</h2>
     <p class="small">The app saves a copy of all ticks, notes and GPS <b>every hour</b> while you work, and keeps them for 20 days
       (photos are not copied again – they stay on the phone). Use these to undo a mistake.
@@ -1176,9 +1190,10 @@ async function renderReports(v) {
     <h2>Phone storage</h2>
     <p class="small" id="storageinfo">Checking…</p>
     <p><a class="btn block" href="help.html">Staff guide / help</a></p>
-    <p class="small muted">Sagar Mela 2027 tracker · data stays on this phone only.</p>`;
+    <p class="small muted">Sagar Mela 2027 tracker · data is kept on this phone${driveOn() ? ' and copied to your own Google Drive' : ' only'}.</p>`;
   $('#restorein').addEventListener('change', e => { restoreBackup(e.target.files[0]); e.target.value = ''; });
   showBackupReady();
+  renderDriveSection();
   renderSnapList(false);
   const si = $('#storageinfo');
   try {
@@ -1271,6 +1286,263 @@ async function restoreSnapshot(id) {
   } catch (e) { console.error(e); toast('⚠ Could not restore: ' + (e.message || e), 6000); }
 }
 
+/* ---------------- Google Drive auto-backup ----------------
+   The phone sends data to a small Google Apps Script in the user's own Google account,
+   which saves the files into a "Sagar Mela 2027 Backups" folder in their Drive.
+   No Google login is needed in the app; a secret key protects the script. */
+const DRIVE_DELAY_MS = 30000;
+let driveTimer = null, driveBusy = false, driveFails = 0, driveState = '';
+const driveOn = () => !!(meta.driveUrl && meta.driveKey && meta.driveEnabled);
+function driveKey() {
+  if (!meta.driveKey) {
+    const a = new Uint8Array(18); crypto.getRandomValues(a);
+    meta.driveKey = Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+    setMeta('driveKey', meta.driveKey).catch(() => {});
+  }
+  return meta.driveKey;
+}
+function driveScript(key) {
+  return `// Sagar Mela 2027 – Google Drive backup helper. Paste ALL of this into script.google.com
+const KEY = '${key || driveKey()}';            // must match the key shown in the app
+const FOLDER = 'Sagar Mela 2027 Backups';
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const req = JSON.parse(e.postData.contents);
+    if (req.key !== KEY) return out_({ ok: false, error: 'Wrong key' });
+    const root = folder_(DriveApp.getRootFolder(), FOLDER);
+    if (req.type === 'ping') {
+      const it = root.getFilesByName('latest-data.json');
+      return out_({ ok: true, folder: root.getUrl(), latest: it.hasNext() ? it.next().getLastUpdated().toISOString() : null });
+    }
+    if (req.type === 'data') {
+      save_(root, 'latest-data.json', req.json);
+      save_(folder_(root, 'Daily copies'), 'data-' + req.day + '.json', req.json);
+      return out_({ ok: true });
+    }
+    if (req.type === 'photo') {
+      const pf = folder_(root, 'Photos');
+      const name = req.pointId + '_' + req.id + '.jpg';
+      if (!pf.getFilesByName(name).hasNext()) {
+        pf.createFile(Utilities.newBlob(Utilities.base64Decode(req.data), 'image/jpeg', name));
+      }
+      return out_({ ok: true });
+    }
+    if (req.type === 'getLatest') {
+      const it = root.getFilesByName('latest-data.json');
+      if (!it.hasNext()) return out_({ ok: false, error: 'No backup in Drive yet' });
+      const names = [];
+      const ph = root.getFoldersByName('Photos');
+      if (ph.hasNext()) { const f = ph.next().getFiles(); while (f.hasNext()) names.push(f.next().getName()); }
+      return out_({ ok: true, json: it.next().getBlob().getDataAsString(), photos: names });
+    }
+    if (req.type === 'getPhoto') {
+      const ph = root.getFoldersByName('Photos');
+      const it = ph.hasNext() ? ph.next().getFilesByName(String(req.name)) : null;
+      if (!it || !it.hasNext()) return out_({ ok: false, error: 'Photo not found' });
+      return out_({ ok: true, data: Utilities.base64Encode(it.next().getBlob().getBytes()) });
+    }
+    return out_({ ok: false, error: 'Unknown request' });
+  } catch (err) {
+    return out_({ ok: false, error: String(err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+function doGet() { return out_({ ok: true, info: 'Sagar Mela 2027 backup helper is running.' }); }
+function folder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+function save_(folder, name, text) {
+  const it = folder.getFilesByName(name);
+  if (it.hasNext()) it.next().setContent(text); else folder.createFile(name, text, 'application/json');
+}
+function out_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+`;
+}
+async function drivePost(body, timeoutMs) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs || 90000);
+  try {
+    const res = await fetch(meta.driveUrl, {
+      method: 'POST', redirect: 'follow', signal: ctl.signal,
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // "simple" request: no CORS pre-check
+      body: JSON.stringify(Object.assign({ key: meta.driveKey }, body))
+    });
+    const txt = await res.text();
+    let out;
+    try { out = JSON.parse(txt); } catch (_) {
+      throw new Error(/<html/i.test(txt) ? 'Script not reachable – check it is deployed with access "Anyone"' : 'Bad reply from script');
+    }
+    if (!out.ok) throw new Error(out.error || 'Script error');
+    return out;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('Timed out (weak network)');
+    if (e instanceof TypeError) throw new Error('No connection to Google');
+    throw e;
+  } finally { clearTimeout(t); }
+}
+function scheduleDriveSync(delay) {
+  if (!driveOn()) return;
+  clearTimeout(driveTimer);
+  driveTimer = setTimeout(driveSync, delay == null ? DRIVE_DELAY_MS : delay);
+}
+function setDriveState(s) { driveState = s; const el = $('#drivestatus'); if (el) el.innerHTML = driveStatusHtml(); const d = $('#drivedash'); if (d) d.innerHTML = driveDashHtml(); }
+async function driveSync() {
+  if (!driveOn() || driveBusy) return;
+  if (meta.driveHold) { setDriveState('hold'); return; } // Drive has data from another phone – don't overwrite
+  if (navigator.onLine === false) { setDriveState('offline'); return; } // the "online" event restarts it
+  driveBusy = true; setDriveState('uploading');
+  try {
+    flushSaves();
+    const ver = dataVer;
+    const needData = meta.driveSyncedVer !== ver || meta.driveSyncedRun !== RUN_ID;
+    if (needData) {
+      const [pts, hist, metas] = await Promise.all([getAll('points'), getAll('history'), getAll('meta')]);
+      const json = JSON.stringify({ app: APP_ID, format: 1, exportedAt: nowISO(), points: pts, history: hist, photos: [],
+        meta: metas.filter(m => ['seeded', 'roundDate'].includes(m.k)) });
+      await drivePost({ type: 'data', json, day: todayIST() });
+      meta.driveSyncedVer = ver; meta.driveSyncedRun = RUN_ID;
+    }
+    // Photos: each one is uploaded once
+    const sent = new Set(meta.drivePhotos || []);
+    const photos = await getAll('photos');
+    for (const r of photos) {
+      if (sent.has(r.id)) continue;
+      const dataUrl = await blobToDataURL(r.blob);
+      await drivePost({ type: 'photo', id: r.id, pointId: r.pointId, data: dataUrl.slice(dataUrl.indexOf(',') + 1) });
+      sent.add(r.id);
+      await setMeta('drivePhotos', Array.from(sent));
+    }
+    await setMeta('driveLast', nowISO());
+    await setMeta('lastBackup', meta.driveLast); // counts as a backup (data is safe off the phone)
+    driveFails = 0; driveBusy = false;
+    setDriveState('ok'); renderBanners();
+    if (dataVer !== ver) scheduleDriveSync(); // more changes came in while uploading
+  } catch (e) {
+    driveBusy = false; driveFails++;
+    await setMeta('driveError', (e.message || String(e)) + ' (' + fmtDateTime(nowISO()) + ')').catch(() => {});
+    setDriveState('error');
+    scheduleDriveSync([60, 120, 300, 600][Math.min(driveFails - 1, 3)] * 1000); // try again later
+  }
+}
+const RUN_ID = uid(); // forces one full data upload each time the app starts
+window.addEventListener('online', () => scheduleDriveSync(2000));
+function driveDashHtml() {
+  if (!driveOn()) return '';
+  return `<p class="small" style="margin:4px 0 0">Google Drive backup: ${driveStatusHtml()}</p>`;
+}
+function driveStatusHtml() {
+  if (!meta.driveUrl || !meta.driveEnabled) return '<b>Off</b>';
+  const last = meta.driveLast ? `last saved <b>${esc(fmtDateTime(meta.driveLast))}</b>` : 'not saved yet';
+  if (meta.driveHold) return `<span style="color:var(--bad)">⏸ Paused – Google Drive already has a backup from another phone or an earlier install.
+    Tap <b>Restore from Google Drive</b> to get it, or <b>Save to Drive now</b> to replace it with this phone's data.</span>`;
+  if (driveState === 'uploading') return `⏳ Saving to Drive… (${last})`;
+  if (driveState === 'offline') return `📵 Waiting for internet – will save automatically (${last})`;
+  if (driveState === 'error') return `<span style="color:var(--bad)">⚠ Could not save: ${esc(meta.driveError || '')}.</span> Will retry. (${last})`;
+  const pending = meta.driveSyncedVer !== dataVer && dataVer > 0;
+  return pending ? `⏳ Changes will be saved in a few seconds (${last})` : `✓ Up to date – ${last}`;
+}
+function renderDriveSection() {
+  const box = $('#drivebox'); if (!box) return;
+  driveKey();
+  box.innerHTML = `
+    <p class="small">Status: <span id="drivestatus">${driveStatusHtml()}</span></p>
+    ${meta.driveEnabled ? `
+      <div class="row"><button class="btn primary" data-act="drive-now">Save to Drive now</button>
+      <button class="btn" data-act="drive-off">Turn off</button></div>
+      <div class="row" style="margin-top:8px"><button class="btn" data-act="drive-restore">Restore from Google Drive</button></div>
+      <details style="margin-top:8px"><summary style="min-height:48px;display:flex;align-items:center;font-weight:700">Setup details</summary>
+        <p class="small">Script address: <span style="word-break:break-all">${esc(meta.driveUrl)}</span></p>
+        <button class="btn block" data-act="drive-copy">Copy setup script again</button></details>`
+    : `
+      <p class="small">One-time setup (about 10 minutes, easiest on a computer). Full steps are in the Staff guide.</p>
+      <ol class="small" style="padding-left:20px">
+        <li>Tap <b>Send setup script</b> and send it to yourself (WhatsApp / email), or <b>Copy</b> it.</li>
+        <li>Open <b>script.google.com</b> → <b>New project</b>, delete what is there, paste the script, tap Save.</li>
+        <li><b>Deploy → New deployment</b> → type <b>Web app</b>, Execute as <b>Me</b>, Who has access <b>Anyone</b> → Deploy → allow access.</li>
+        <li>Copy the <b>Web app URL</b> (ends with <b>/exec</b>) and paste it below.</li>
+      </ol>
+      <div class="row"><button class="btn" data-act="drive-share">Send setup script</button><button class="btn" data-act="drive-copy">Copy script</button></div>
+      <label class="f" for="drivekey">Key</label>
+      <input type="text" id="drivekey" value="${esc(meta.driveKey)}" autocomplete="off" autocapitalize="off" spellcheck="false" style="font-family:monospace;font-size:16px">
+      <p class="small muted" style="margin:4px 0 0">Leave as it is for a new setup. On a new phone, paste the key from the
+        <code>const KEY = '…'</code> line of your existing script.</p>
+      <label class="f" for="driveurl">Web app URL</label>
+      <input type="text" id="driveurl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(meta.driveUrl || '')}" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button class="btn primary block" style="margin-top:8px" data-act="drive-connect">Test &amp; turn on</button>`}`;
+}
+function formKey() { const f = $('#drivekey'); const v = f ? f.value.trim() : ''; return /^[A-Za-z0-9_-]{8,128}$/.test(v) ? v : driveKey(); }
+async function driveConnect(btn) {
+  const url = ($('#driveurl').value || '').trim();
+  if (!/^https:\/\/script\.google(usercontent)?\.com\/.+\/exec(\?.*)?$/.test(url)) {
+    toast('Paste the Web app URL from Apps Script. It starts with https://script.google.com and ends with /exec', 6000); return;
+  }
+  const key = ($('#drivekey').value || '').trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) { toast('The key should be letters and numbers only (no spaces or quotes).', 5000); return; }
+  btn.disabled = true; btn.textContent = 'Testing…';
+  const oldUrl = meta.driveUrl, oldKey = meta.driveKey;
+  meta.driveUrl = url; meta.driveKey = key;
+  try {
+    const r = await drivePost({ type: 'ping' }, 45000);
+    await setMeta('driveUrl', url);
+    await setMeta('driveKey', key);
+    await setMeta('driveEnabled', true);
+    await setMeta('drivePhotos', []);
+    meta.driveSyncedVer = null;
+    const phoneEmpty = !points.some(p => p.lastChecked);
+    if (r.latest && phoneEmpty) {
+      await setMeta('driveHold', true);
+      renderDriveSection();
+      if (await confirmBox('Backup found in Google Drive',
+        `<p>Your Drive already has a backup (last saved <b>${esc(fmtDateTime(r.latest))}</b>). This phone has no data yet.</p>
+         <p>Restore the Drive backup to this phone now?</p>`, 'Restore now')) await driveRestore();
+      return;
+    }
+    await setMeta('driveHold', false);
+    toast('✓ Connected to Google Drive. Saving your data now…', 4000);
+    renderDriveSection();
+    driveSync();
+  } catch (e) {
+    meta.driveUrl = oldUrl; meta.driveKey = oldKey;
+    btn.disabled = false; btn.textContent = 'Test & turn on';
+    toast('⚠ Not connected: ' + e.message + (/Wrong key/.test(e.message) ? '. Copy the setup script again – the key changed.' : ''), 7000);
+  }
+}
+async function driveRestore() {
+  if (navigator.onLine === false) { toast('You are offline. Connect to the internet first.'); return; }
+  toast('Fetching backup from Google Drive…', 30000);
+  let r;
+  try { r = await drivePost({ type: 'getLatest' }); } catch (e) { toast('⚠ ' + e.message, 6000); return; }
+  let data;
+  try { data = JSON.parse(r.json); } catch (_) { toast('⚠ The Drive backup is damaged.', 5000); return; }
+  const names = (r.photos || []).filter(n => /^[A-Z]{3}-[KWL]\d{2,3}_[a-z0-9]+\.jpg$/.test(n));
+  toast('', 1);
+  const restored = await restoreData(data, 'Google Drive backup', names.length, async () => {
+    const out = [];
+    for (let i = 0; i < names.length; i++) {
+      toast(`Downloading photos ${i + 1}/${names.length}…`, 60000);
+      try {
+        const ph = await drivePost({ type: 'getPhoto', name: names[i] });
+        const m = /^([A-Z]{3}-[KWL]\d{2,3})_([a-z0-9]+)\.jpg$/.exec(names[i]);
+        out.push({ id: m[2], pointId: m[1], at: nowISO(), data: 'data:image/jpeg;base64,' + ph.data });
+      } catch (e) { console.warn('photo skipped', names[i], e); }
+    }
+    return out;
+  });
+  if (!restored) return;
+  // photos now on the phone are already in Drive; uploads can carry on safely
+  await setMeta('drivePhotos', (await getAll('photos')).map(p => p.id));
+  await setMeta('driveHold', false);
+  renderDriveSection();
+  scheduleDriveSync(1000);
+}
+
 /* ---------------- Event delegation ---------------- */
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]');
@@ -1301,6 +1573,24 @@ document.addEventListener('click', async e => {
     }
     case 'gps': if (p) saveGps(p, el); break;
     case 'clear-gps': if (p) clearGps(p); break;
+    case 'drive-copy': toast(await copyText(driveScript(formKey())) ? 'Setup script copied ✓ Paste it in script.google.com' : 'Could not copy'); break;
+    case 'drive-share':
+      if (navigator.share) { try { await navigator.share({ title: 'Sagar Mela backup script', text: driveScript(formKey()) }); } catch (_) { /* cancelled */ } }
+      else toast(await copyText(driveScript(formKey())) ? 'Setup script copied ✓' : 'Could not copy');
+      break;
+    case 'drive-connect': driveConnect(el); break;
+    case 'drive-now':
+      if (meta.driveHold) {
+        if (!await confirmBox('Replace the Drive backup?', '<p>The backup in Google Drive will be replaced by the data on <b>this phone</b>. (Older daily copies in Drive stay.)</p>', 'Replace', true)) break;
+        await setMeta('driveHold', false);
+      }
+      driveFails = 0; driveSync(); break;
+    case 'drive-restore': driveRestore(); break;
+    case 'drive-off':
+      if (await confirmBox('Turn off Google Drive backup?', 'Files already in your Drive stay there. You can turn it on again any time.', 'Turn off', true)) {
+        await setMeta('driveEnabled', false); clearTimeout(driveTimer); driveState = ''; renderDriveSection();
+      }
+      break;
     case 'del-photo': if (p) deletePhoto(p, el.dataset.ph); break;
     case 'view-photo': viewPhoto(el.dataset.src); break;
     case 'del-point': if (p) deletePoint(p); break;
@@ -1395,6 +1685,7 @@ async function init() {
   }
   render();
   setupSW();
+  scheduleDriveSync(3000);
   if (hoursSince(meta.lastSnap) * 60 >= SNAP_EVERY_MIN && points.some(p => p.lastChecked)) takeSnapshot('auto').catch(() => {});
   // Re-check banners every few minutes (new day / backup reminder)
   setInterval(renderBanners, 5 * 60 * 1000);
