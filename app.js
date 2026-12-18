@@ -376,7 +376,8 @@ function renderDash(v) {
   const problems = points.filter(p => p.problem).sort(cmpPoints);
   const checkedToday = points.filter(p => p.lastChecked && dateOfISO(p.lastChecked) === today).length;
   const nType = t => points.filter(p => p.type === t).length;
-  let h = `<p class="muted small" style="margin:4px 0 10px">Today: <b>${esc(fmtDayY(today))}</b> (IST) · Work period 1–17 Jan 2027</p>`;
+  let h = `<div class="brand"><img src="icons/logo.jpg" alt="Gangasagar Mela 2027 – P.H.E.D."></div>
+  <p class="muted small" style="margin:4px 0 10px;text-align:center">Today: <b>${esc(fmtDayY(today))}</b> (IST) · Work period 1–17 Jan 2027</p>`;
 
   if (points.length > ISP_LINES) {
     h += `<div class="banner danger" style="margin:0 0 12px">⚠ ${points.length} points but only ${ISP_LINES} ISP lines.
@@ -505,6 +506,10 @@ async function renderPoint(v, id) {
     <h3>Location</h3>
     <div id="gpsbox"></div>
     <button class="btn primary block" data-act="gps">📍 Save my current location</button>
+    <div class="saverow">
+      <button class="btn save" data-act="save-point">💾 Save</button>
+      <button class="btn reset" data-act="reset-point">↺ Reset</button>
+    </div>
 
     <h3>History</h3>
     <div id="hist" class="muted">Loading…</div>
@@ -672,6 +677,27 @@ async function saveGps(p, btn) {
     toast(`Location saved (±${Math.round(pos.acc)} m)`);
   } catch (e) { toast('⚠ ' + e.message, 6000); }
   btn.disabled = false; btn.textContent = '📍 Save my current location';
+}
+
+/* "Save" button: everything already auto-saves; this confirms it and marks the point as checked now. */
+async function savePointNow(p) {
+  const pend = pendingSaves.get(p.id);
+  if (pend) { clearTimeout(pend.t); pendingSaves.delete(p.id); }
+  const n = $('#note'); if (n) p.note = n.value;
+  const sp = $('#speed');
+  if (sp) { const v = parseFloat(sp.value); p.speed = isFinite(v) && v >= 0 ? Math.round(v * 10) / 10 : null; }
+  if (await savePoint(p)) toast(`✓ ${p.id} saved – ${STATUS[statusOf(p)].l}`, 2500);
+}
+/* "Reset" button: clear this point's ticks, problem flag, note and speed (photos and GPS stay). */
+async function resetPoint(p) {
+  if (!await confirmBox(`Reset ${p.id}?`,
+    `<p>This clears all <b>ticks</b>, the <b>Not working</b> flag, the <b>note</b> and the <b>speed</b> for this point.</p>
+     <p>Photos and saved location are kept. A safety copy is made first, so you can undo this from
+     Reports → Automatic safety copies.</p>`, 'Reset', true)) return;
+  flushSaves();
+  try { await takeSnapshot('before-reset'); } catch (e) { console.warn(e); }
+  p.checks = {}; p.problem = false; p.note = ''; p.speed = null;
+  if (await savePoint(p)) { toast(`${p.id} reset`); render(); }
 }
 
 async function clearGps(p) {
@@ -1255,7 +1281,7 @@ async function renderSnapList(all) {
   box.innerHTML = recs.filter(Boolean).map(r => {
     const prob = r.points.filter(p => p.problem).length;
     const ticks = r.points.reduce((n, p) => n + Object.values(p.checks || {}).filter(Boolean).length, 0);
-    const why = r.reason === 'before-restore' ? ' · made before a restore' : r.reason === 'before-round' ? " · made before starting a round" : '';
+    const why = r.reason === 'before-restore' ? ' · made before a restore' : r.reason === 'before-round' ? " · made before starting a round" : r.reason === 'before-reset' ? ' · made before a Reset' : '';
     return `<li class="item"><div><div style="font-weight:800">${esc(fmtDateTime(r.at))}</div>
       <div class="sub">${r.points.length} points · ${ticks} ticks · ${prob} problems${esc(why)}</div></div>
       <button class="btn" style="flex:none;min-height:48px" data-act="restore-snap" data-id="${esc(r.id)}">Restore</button></li>`;
@@ -1573,6 +1599,8 @@ document.addEventListener('click', async e => {
     }
     case 'gps': if (p) saveGps(p, el); break;
     case 'clear-gps': if (p) clearGps(p); break;
+    case 'save-point': if (p) savePointNow(p); break;
+    case 'reset-point': if (p) resetPoint(p); break;
     case 'drive-copy': toast(await copyText(driveScript(formKey())) ? 'Setup script copied ✓ Paste it in script.google.com' : 'Could not copy'); break;
     case 'drive-share':
       if (navigator.share) { try { await navigator.share({ title: 'Sagar Mela backup script', text: driveScript(formKey()) }); } catch (_) { /* cancelled */ } }

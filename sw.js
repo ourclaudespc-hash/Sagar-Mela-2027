@@ -1,5 +1,5 @@
 /* Service worker: keeps the whole app available offline. Bump VERSION when files change. */
-const VERSION = 'sm2027-v1.4.0';
+const VERSION = 'sm2027-v1.5.0';
 const SHELL_CACHE = 'shell-' + VERSION;
 const TILE_CACHE = 'osm-tiles-v1';
 const MAX_TILES = 2500;
@@ -20,7 +20,9 @@ const SHELL = [
   'icons/icon-192.png',
   'icons/icon-512.png',
   'icons/apple-touch-icon.png',
-  'icons/favicon-32.png'
+  'icons/favicon-32.png',
+  'icons/icon-maskable-512.png',
+  'icons/logo.jpg'
 ];
 
 self.addEventListener('install', event => {
